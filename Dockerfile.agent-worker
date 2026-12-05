@@ -1,0 +1,52 @@
+FROM golang:1.26-bookworm AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=0 GOAMD64=v1 go build -trimpath -o /out/ai-builder-node ./cmd/node
+
+FROM debian:bookworm-slim
+ARG INSTALL_NODEJS=1
+ARG INSTALL_CODEX=1
+ARG INSTALL_CLAUDE=1
+ARG INSTALL_ANTIGRAVITY=1
+ARG INSTALL_OPENCODE=1
+ARG INSTALL_COPILOT=1
+ARG INSTALL_QWEN=1
+ARG INSTALL_PI=1
+ARG CODEX_VERSION=latest
+ARG CLAUDE_CODE_VERSION=latest
+ARG CLAUDE_ACP_VERSION=latest
+ARG OPENCODE_VERSION=latest
+ARG COPILOT_VERSION=latest
+ARG QWEN_VERSION=latest
+ARG PI_VERSION=latest
+RUN set -eu; \
+    for flag in "$INSTALL_NODEJS" "$INSTALL_CODEX" "$INSTALL_CLAUDE" "$INSTALL_ANTIGRAVITY" "$INSTALL_OPENCODE" "$INSTALL_COPILOT" "$INSTALL_QWEN" "$INSTALL_PI"; do case "$flag" in 0|1) ;; *) echo 'Install flags must be 0 or 1' >&2; exit 1;; esac; done; \
+    if [ "$INSTALL_NODEJS" = 0 ] && { [ "$INSTALL_CODEX" = 1 ] || [ "$INSTALL_CLAUDE" = 1 ] || [ "$INSTALL_OPENCODE" = 1 ] || [ "$INSTALL_COPILOT" = 1 ] || [ "$INSTALL_QWEN" = 1 ] || [ "$INSTALL_PI" = 1 ]; }; then echo 'NPM harnesses require INSTALL_NODEJS=1' >&2; exit 1; fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates git openssh-client curl python3 procps jq; \
+    if [ "$INSTALL_NODEJS" = 1 ]; then \
+      apt-get install -y --no-install-recommends gnupg; \
+      curl --fail --silent --show-error --location https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /usr/share/keyrings/nodesource.gpg; \
+      echo 'deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main' > /etc/apt/sources.list.d/nodesource.list; \
+      apt-get update; apt-get install -y --no-install-recommends nodejs; \
+    fi; \
+    if [ "$INSTALL_CODEX" = 1 ]; then npm install --global "@openai/codex@$CODEX_VERSION"; fi; \
+    if [ "$INSTALL_CLAUDE" = 1 ]; then npm install --global "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" "@zed-industries/claude-agent-acp@$CLAUDE_ACP_VERSION"; fi; \
+    if [ "$INSTALL_OPENCODE" = 1 ]; then npm install --global "opencode-ai@$OPENCODE_VERSION"; fi; \
+    if [ "$INSTALL_COPILOT" = 1 ]; then npm install --global "@github/copilot@$COPILOT_VERSION"; fi; \
+    if [ "$INSTALL_QWEN" = 1 ]; then npm install --global "@qwen-code/qwen-code@$QWEN_VERSION"; fi; \
+    if [ "$INSTALL_PI" = 1 ]; then npm install --global "@mariozechner/pi-coding-agent@$PI_VERSION"; fi; \
+    if [ "$INSTALL_ANTIGRAVITY" = 1 ]; then HOME=/tmp/agy-install curl --fail --silent --show-error --location https://antigravity.google/cli/install.sh | HOME=/tmp/agy-install bash && cp /tmp/agy-install/.local/bin/agy /usr/local/bin/agy && chmod 0755 /usr/local/bin/agy && rm -rf /tmp/agy-install; fi; \
+    rm -rf /var/lib/apt/lists/* /root/.npm; \
+    useradd --create-home --uid 10001 --shell /bin/sh aibworker; \
+    mkdir -p /workspace /home/aibworker/.ai-builder; chown -R 10001:10001 /workspace /home/aibworker
+COPY --from=builder /out/ai-builder-node /usr/local/bin/ai-builder-node
+RUN ln -sf /usr/local/bin/ai-builder-node /usr/local/bin/aib
+COPY --chmod=0755 scripts/worker-entrypoint.sh /usr/local/bin/ai-builder-worker-entrypoint.sh
+ENV HOME=/home/aibworker
+USER 10001:10001
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/ai-builder-worker-entrypoint.sh"]

@@ -1,0 +1,14 @@
+{
+  "controllerUrl": "http://127.0.0.1:24000",
+  "name": "my-computer",
+  "roots": ["/home/you/projects"],
+  "capacity": 4,
+  "harnesses": [
+    {"id":"codex","name":"Codex","protocol":"codex-app-server","command":"codex","args":["app-server","--listen","stdio://"]},
+    {"id":"claude","name":"Claude ACP","protocol":"acp","command":"claude-agent-acp","args":[]},
+    {"id":"opencode","name":"OpenCode","protocol":"acp","command":"opencode","args":["acp"]},
+    {"id":"copilot","name":"Copilot CLI","protocol":"acp","command":"copilot","args":["--acp","--stdio"]},
+    {"id":"qwen","name":"Qwen Code","protocol":"acp","command":"qwen","args":["--acp"]},
+    {"id":"pi","name":"Pi","protocol":"pi-rpc","command":"pi","args":["--mode","rpc"]}
+  ]
+}

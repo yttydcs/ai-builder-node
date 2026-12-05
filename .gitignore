@@ -1,0 +1,28 @@
+# Build outputs
+bin/
+dist/
+coverage/
+
+# Local configuration
+.env
+.env.*
+!.env.example
+
+# Local session workspaces and private Node identity/state
+workspaces/
+tmp/
+.agent-platform/
+*.state.json*
+node-state.json*
+node-config.json
+node-config.local.json
+/node
+/node.exe
+
+# Editor/system files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+.ace-tool/

@@ -1,0 +1,907 @@
+package platform
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type repoManifest struct {
+	PrimaryRemoteURL string      `json:"primaryRemoteUrl,omitempty"`
+	DefaultBranch    string      `json:"defaultBranch,omitempty"`
+	Subrepos         []repoEntry `json:"subrepos,omitempty"`
+}
+type repoEntry struct {
+	RelPath       string `json:"relPath"`
+	RemoteURL     string `json:"remoteUrl"`
+	DefaultBranch string `json:"defaultBranch,omitempty"`
+}
+type gitCredential struct {
+	Type     string `json:"type"`
+	Username string `json:"username,omitempty"`
+	Secret   string `json:"secret"`
+}
+
+func decodeGitValue(value any, target any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, target)
+}
+
+// Resolve existing ancestors before creating anything, including symlink checks.
+func (r *Runtime) gitDirectory(p string) (string, error) {
+	if !filepath.IsAbs(p) {
+		return "", errors.New("Git directory must be absolute")
+	}
+	p = filepath.Clean(p)
+	ancestor := p
+	for {
+		if _, err := os.Lstat(ancestor); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			return "", errors.New("Git directory has no existing ancestor")
+		}
+		ancestor = parent
+	}
+	canonical, err := AllowedDirectory(r.cfg.Roots, ancestor)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(ancestor, p)
+	if err != nil {
+		return "", err
+	}
+	p = filepath.Join(canonical, rel)
+	if err := os.MkdirAll(p, 0700); err != nil {
+		return "", err
+	}
+	return AllowedDirectory(r.cfg.Roots, p)
+}
+
+func gitEnvironment() []string {
+	env := []string{}
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if !strings.HasPrefix(strings.ToUpper(key), "GIT_") {
+			env = append(env, entry)
+		}
+	}
+	return append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1")
+}
+
+// No command output is included in errors: a remote server can echo credentials.
+func runGit(ctx context.Context, cwd string, env []string, input io.Reader, args ...string) (string, error) {
+	base := []string{"-c", "core.hooksPath=", "-c", "core.fsmonitor=false", "-c", "credential.helper=", "-C", cwd}
+	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
+	cmd.Env = env
+	if env == nil {
+		cmd.Env = gitEnvironment()
+	}
+	cmd.Stdin = input
+	var out gitOutputBuffer
+	cmd.Stdout = &out
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s failed: %w", args[0], err)
+	}
+	return out.String(), nil
+}
+
+type gitOutputBuffer struct{ buffer bytes.Buffer }
+
+func (b *gitOutputBuffer) Write(p []byte) (int, error) {
+	if b.buffer.Len()+len(p) > 512<<10 {
+		return 0, errors.New("Git output exceeds 512 KiB; choose a narrower workspace")
+	}
+	return b.buffer.Write(p)
+}
+func (b *gitOutputBuffer) String() string { return b.buffer.String() }
+
+func gitAuth(credential gitCredential) ([]string, func(), error) {
+	env := gitEnvironment()
+	if credential.Secret == "" {
+		return env, func() {}, nil
+	}
+	dir, err := os.MkdirTemp("", "aib-git-auth-")
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	switch credential.Type {
+	case "ssh_key":
+		key := filepath.Join(dir, "key")
+		if err := os.WriteFile(key, []byte(credential.Secret), 0600); err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+		quoted := "'" + strings.ReplaceAll(filepath.ToSlash(key), "'", "'\\''") + "'"
+		env = append(env, "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "+quoted)
+	case "password", "api_key":
+		// Git for Windows also executes askpass through its bundled sh.
+		askpass := filepath.Join(dir, "askpass.sh")
+		script := "#!/bin/sh\ncase \"$1\" in *sername*) printf '%s\\n' \"$AIB_GIT_USERNAME\" ;; *) printf '%s\\n' \"$AIB_GIT_SECRET\" ;; esac\n"
+		if err := os.WriteFile(askpass, []byte(script), 0700); err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+		username := credential.Username
+		if username == "" {
+			username = "git"
+		}
+		env = append(env, "GIT_ASKPASS="+filepath.ToSlash(askpass), "AIB_GIT_USERNAME="+username, "AIB_GIT_SECRET="+credential.Secret)
+	default:
+		cleanup()
+		return nil, nil, errors.New("unsupported Git credential type")
+	}
+	return env, cleanup, nil
+}
+
+func validGitRemote(remote string) bool {
+	if remote == "" || strings.ContainsAny(remote, "\x00\r\n") || strings.HasPrefix(remote, "-") {
+		return false
+	}
+	if filepath.IsAbs(remote) {
+		return true
+	}
+	if strings.Contains(remote, "://") {
+		u, err := url.Parse(remote)
+		if err != nil || u.RawQuery != "" || u.Fragment != "" {
+			return false
+		}
+		if u.Scheme == "file" {
+			return u.User == nil && (u.Host == "" || u.Host == "localhost") && u.Path != ""
+		}
+		return u.Host != "" && (u.User == nil || u.Scheme == "ssh" && u.User.String() == "git") && (u.Scheme == "https" || u.Scheme == "http" || u.Scheme == "ssh" || u.Scheme == "git")
+	}
+	host, p, ok := strings.Cut(remote, ":")
+	return ok && strings.HasPrefix(host, "git@") && !strings.ContainsAny(host, "/\\") && p != ""
+}
+
+func parseRepoManifest(value any) (repoManifest, error) {
+	var manifest repoManifest
+	if err := decodeGitValue(value, &manifest); err != nil {
+		return manifest, err
+	}
+	if manifest.PrimaryRemoteURL == "" && len(manifest.Subrepos) == 0 {
+		return manifest, errors.New("repoManifest requires a primary remote or subrepos")
+	}
+	if manifest.PrimaryRemoteURL != "" && !validGitRemote(manifest.PrimaryRemoteURL) {
+		return manifest, errors.New("use a credential-free Git remote URL or absolute local repository path")
+	}
+	seen := []string{}
+	for _, repo := range manifest.Subrepos {
+		p := filepath.FromSlash(repo.RelPath)
+		if p == "" || p == "." || filepath.IsAbs(p) || filepath.Clean(p) != p || p == ".." || strings.HasPrefix(p, ".."+string(filepath.Separator)) || strings.ContainsAny(repo.RelPath, "\\:") || !validGitRemote(repo.RemoteURL) {
+			return manifest, errors.New("invalid subrepo path or remote")
+		}
+		for _, part := range strings.Split(repo.RelPath, "/") {
+			if part == ".git" || strings.HasPrefix(part, ".aib-") {
+				return manifest, errors.New("subrepo path uses a reserved directory")
+			}
+		}
+		for _, prior := range seen {
+			if repo.RelPath == prior || strings.HasPrefix(repo.RelPath, prior+"/") || strings.HasPrefix(prior, repo.RelPath+"/") {
+				return manifest, errors.New("subrepo paths must not overlap")
+			}
+		}
+		seen = append(seen, repo.RelPath)
+	}
+	return manifest, nil
+}
+
+func validateLocalGitSource(ctx context.Context, roots []string, canonical string) error {
+	if _, err := os.Lstat(filepath.Join(canonical, ".git")); err == nil {
+		info, err := probeGitInfo(ctx, roots, canonical)
+		if err != nil {
+			return err
+		}
+		if !info.IsGitRepo {
+			return errors.New("local Git source is not a valid Git repository")
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if !probeFile(roots, canonical, "HEAD") {
+		return errors.New("local Git source is not a valid Git repository")
+	}
+	return probeGitDir(roots, canonical)
+}
+
+func (r *Runtime) resolveRemoteSource(ctx context.Context, remote string) (string, error) {
+	if !validGitRemote(remote) {
+		return "", errors.New("invalid credential-free Git remote")
+	}
+	localSource := remote
+	if u, err := url.Parse(remote); err == nil && u.Scheme == "file" {
+		localSource = filepath.FromSlash(u.Path)
+		if len(localSource) > 2 && localSource[0] == filepath.Separator && filepath.VolumeName(localSource[1:]) != "" {
+			localSource = localSource[1:]
+		}
+		if !filepath.IsAbs(localSource) {
+			return "", errors.New("local Git source must be absolute")
+		}
+	}
+	if filepath.IsAbs(localSource) {
+		canonical, err := AllowedDirectory(r.cfg.Roots, localSource)
+		if err != nil {
+			return "", fmt.Errorf("local Git source is outside allowed roots: %w", err)
+		}
+		if err := validateLocalGitSource(ctx, r.cfg.Roots, canonical); err != nil {
+			return "", err
+		}
+		return canonical, nil
+	}
+	return remote, nil
+}
+
+func (r *Runtime) cloneRepositoryIfMissing(ctx context.Context, cwd, remote, branch string, env []string) error {
+	resolvedRemote, err := r.resolveRemoteSource(ctx, remote)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(cwd, ".git")); errors.Is(err, os.ErrNotExist) {
+		if _, err := r.gitDirectory(filepath.Dir(cwd)); err != nil {
+			return err
+		}
+		if _, err := r.gitDirectory(cwd); err != nil {
+			return err
+		}
+		args := []string{"clone"}
+		if branch != "" {
+			args = append(args, "--branch", branch)
+		}
+		args = append(args, "--", resolvedRemote, cwd)
+		_, err := runGit(ctx, filepath.Dir(cwd), env, nil, args...)
+		return err
+	} else if err != nil {
+		return err
+	}
+	cwd, err = AllowedDirectory(r.cfg.Roots, cwd)
+	if err != nil {
+		return err
+	}
+	_, err = probeGitInfo(ctx, r.cfg.Roots, cwd)
+	return err
+}
+
+func (r *Runtime) ensureManagedPrimary(c Command) (string, error) {
+	r.gitMu.Lock()
+	defer r.gitMu.Unlock()
+	base, err := r.gitDirectory(stringValue(c.Payload, "cwd"))
+	if err != nil {
+		return "", err
+	}
+	if c.Payload["repoManifest"] == nil {
+		return base, nil
+	}
+	manifest, err := parseRepoManifest(c.Payload["repoManifest"])
+	if err != nil {
+		return "", err
+	}
+	var credential gitCredential
+	if value := c.Payload["gitCredential"]; value != nil {
+		if err := decodeGitValue(value, &credential); err != nil {
+			return "", err
+		}
+	}
+	env, cleanup, err := gitAuth(credential)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(r.ctx, 2*time.Minute)
+	defer cancel()
+	if manifest.PrimaryRemoteURL != "" {
+		if err := r.cloneRepositoryIfMissing(ctx, base, manifest.PrimaryRemoteURL, manifest.DefaultBranch, env); err != nil {
+			return "", err
+		}
+	}
+	for _, repo := range manifest.Subrepos {
+		if manifest.PrimaryRemoteURL != "" {
+			if err := r.excludeGitPath(ctx, base, repo.RelPath+"/"); err != nil {
+				return "", err
+			}
+		}
+		if err := r.cloneRepositoryIfMissing(ctx, filepath.Join(base, filepath.FromSlash(repo.RelPath)), repo.RemoteURL, repo.DefaultBranch, env); err != nil {
+			return "", err
+		}
+	}
+	return base, nil
+}
+
+func (r *Runtime) syncRepository(ctx context.Context, cwd, remote, branch string, env []string) error {
+	var err error
+	remote, err = r.resolveRemoteSource(ctx, remote)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(cwd, ".git")); errors.Is(err, os.ErrNotExist) {
+		if _, err := r.gitDirectory(filepath.Dir(cwd)); err != nil {
+			return err
+		}
+		if _, err := r.gitDirectory(cwd); err != nil {
+			return err
+		}
+		args := []string{"clone"}
+		if branch != "" {
+			args = append(args, "--branch", branch)
+		}
+		args = append(args, "--", remote, cwd)
+		_, err := runGit(ctx, filepath.Dir(cwd), env, nil, args...)
+		return err
+	} else if err != nil {
+		return err
+	}
+	cwd, err = AllowedDirectory(r.cfg.Roots, cwd)
+	if err != nil {
+		return err
+	}
+	if _, err := probeGitInfo(ctx, r.cfg.Roots, cwd); err != nil {
+		return err
+	}
+	status, err := runGit(ctx, cwd, nil, nil, "status", "--porcelain")
+	if err != nil {
+		return err
+	}
+	if status != "" {
+		return errors.New("managed base is dirty; preserve its changes before syncing")
+	}
+	if _, err := runGit(ctx, cwd, env, nil, "remote", "set-url", "origin", remote); err != nil {
+		return err
+	}
+	if _, err := runGit(ctx, cwd, env, nil, "fetch", "--prune", "origin"); err != nil {
+		return err
+	}
+	ref := "refs/remotes/origin/HEAD"
+	if branch != "" {
+		ref = "refs/remotes/origin/" + branch
+	}
+	_, err = runGit(ctx, cwd, nil, nil, "reset", "--hard", ref)
+	return err
+}
+
+func (r *Runtime) syncManaged(c Command) (string, error) {
+	manifest, err := parseRepoManifest(c.Payload["repoManifest"])
+	if err != nil {
+		return "", err
+	}
+	var credential gitCredential
+	if value := c.Payload["gitCredential"]; value != nil {
+		if err := decodeGitValue(value, &credential); err != nil {
+			return "", err
+		}
+	}
+	env, cleanup, err := gitAuth(credential)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(r.ctx, 2*time.Minute)
+	defer cancel()
+	dir, err := r.gitDirectory(stringValue(c.Payload, "cwd"))
+	if err != nil {
+		return "", err
+	}
+	base := filepath.Join(dir, "base")
+	if manifest.PrimaryRemoteURL != "" {
+		if err := r.syncRepository(ctx, base, manifest.PrimaryRemoteURL, manifest.DefaultBranch, env); err != nil {
+			return "", err
+		}
+	} else {
+		if _, err := r.gitDirectory(base); err != nil {
+			return "", err
+		}
+	}
+	for _, repo := range manifest.Subrepos {
+		if manifest.PrimaryRemoteURL != "" {
+			if err := r.excludeGitPath(ctx, base, repo.RelPath+"/"); err != nil {
+				return "", err
+			}
+		}
+		if err := r.syncRepository(ctx, filepath.Join(base, filepath.FromSlash(repo.RelPath)), repo.RemoteURL, repo.DefaultBranch, env); err != nil {
+			return "", err
+		}
+	}
+	return base, nil
+}
+
+func (r *Runtime) excludeGitPath(ctx context.Context, cwd, entry string) error {
+	p, err := runGit(ctx, cwd, nil, nil, "rev-parse", "--git-path", "info/exclude")
+	if err != nil {
+		return err
+	}
+	p = strings.TrimSpace(p)
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(cwd, p)
+	}
+	if _, err := r.gitDirectory(filepath.Dir(p)); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(p); err == nil && !probePath(r.cfg.Roots, p) {
+		return errors.New("Git exclude file escapes roots")
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	entry = "/" + strings.TrimPrefix(entry, "/")
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line == entry {
+			return nil
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := io.WriteString(f, "\n"+entry+"\n")
+	return errors.Join(writeErr, f.Close())
+}
+
+// Discover actual nested repos (including compound workspaces), without traversing
+// Git internals, ignored worktree containers or symlinks.
+func (r *Runtime) gitRepos(ctx context.Context, cwd string) ([]string, error) {
+	repos := []string{}
+	entries := 0
+	err := filepath.WalkDir(cwd, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		entries++
+		if entries > 100000 {
+			return errors.New("workspace too large to inspect; choose a narrower directory")
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		if p != cwd && (d.Name() == ".git" || strings.HasPrefix(d.Name(), ".aib-") || d.Name() == "node_modules") {
+			return filepath.SkipDir
+		}
+		if _, err := os.Lstat(filepath.Join(p, ".git")); err == nil {
+			if _, err := AllowedDirectory(r.cfg.Roots, p); err != nil {
+				return err
+			}
+			if _, err := probeGitInfo(ctx, r.cfg.Roots, p); err != nil {
+				return err
+			}
+			repos = append(repos, p)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	})
+	return repos, err
+}
+
+func (r *Runtime) createWorktree(c Command) (worktreeDir, worktreeBranch string, resultErr error) {
+	if !safeID.MatchString(c.SessionID) {
+		return "", "", errors.New("invalid worktree session ID")
+	}
+	if len(stringValue(c.Payload, "uncommittedPatch")) > 512<<10 {
+		return "", "", errors.New("uncommittedPatch exceeds 512 KiB")
+	}
+	r.gitMu.Lock()
+	defer r.gitMu.Unlock()
+	source := stringValue(c.Payload, "cwd")
+	mode := stringValue(c.Payload, "locationMode")
+	if mode != "" && mode != "attached" && mode != "managed" {
+		return "", "", errors.New("locationMode must be attached or managed")
+	}
+	managed := stringValue(c.Payload, "locationMode") == "managed"
+	var target string
+	if managed {
+		var base string
+		var err error
+		if c.Payload["repoManifest"] == nil {
+			dir, dirErr := r.gitDirectory(stringValue(c.Payload, "cwd"))
+			if dirErr != nil {
+				return "", "", dirErr
+			}
+			base, err = r.gitDirectory(filepath.Join(dir, "base"))
+		} else {
+			base, err = r.syncManaged(c)
+			if err != nil && strings.Contains(err.Error(), "managed base is dirty") {
+				// When the primary checkout has local edits or build artifacts, still allow
+				// creating an isolated worktree from its current HEAD without wiping changes.
+				base = filepath.Join(stringValue(c.Payload, "cwd"), "base")
+				err = nil
+			}
+		}
+		if err != nil {
+			return "", "", err
+		}
+		source = base
+		target = filepath.Join(stringValue(c.Payload, "cwd"), "worktrees", c.SessionID)
+	} else {
+		canonical, err := AllowedDirectory(r.cfg.Roots, source)
+		if err != nil {
+			return "", "", err
+		}
+		source = canonical
+		target = filepath.Join(filepath.Dir(source), ".aib-worktrees", filepath.Base(source)+"-"+c.SessionID)
+		for _, root := range r.cfg.Roots {
+			if source == root {
+				target = filepath.Join(source, ".aib-worktrees", c.SessionID)
+				if _, err := os.Lstat(filepath.Join(source, ".git")); err == nil {
+					if err := r.excludeGitPath(r.ctx, source, ".aib-worktrees/"); err != nil {
+						return "", "", err
+					}
+				}
+				break
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, 2*time.Minute)
+	defer cancel()
+	repos, err := r.gitRepos(ctx, source)
+	if err != nil {
+		return "", "", err
+	}
+	if len(repos) == 0 {
+		return "", "", errors.New("worktree requires a Git repository")
+	}
+	if _, err := r.gitDirectory(filepath.Dir(target)); err != nil {
+		return "", "", err
+	}
+	branch := "aib/" + c.SessionID
+	created := []string{}
+	success := false
+	defer func() {
+		if success {
+			return
+		}
+		for i := len(created) - 1; i >= 0; i-- {
+			_, removeErr := runGit(ctx, repos[i], nil, nil, "worktree", "remove", "--force", created[i])
+			_, branchErr := runGit(ctx, repos[i], nil, nil, "branch", "-D", branch)
+			resultErr = errors.Join(resultErr, removeErr, branchErr)
+		}
+	}()
+	for _, repo := range repos {
+		rel, _ := filepath.Rel(source, repo)
+		dest := filepath.Join(target, rel)
+		if rel != "." {
+			if _, err := r.gitDirectory(filepath.Dir(dest)); err != nil {
+				return "", "", err
+			}
+		}
+		if _, err := runGit(ctx, repo, nil, nil, "worktree", "add", "-B", branch, dest, "HEAD"); err != nil {
+			return "", "", err
+		}
+		created = append(created, dest)
+		if rel != "." && repos[0] == source {
+			if err := r.excludeGitPath(ctx, target, filepath.ToSlash(rel)+"/"); err != nil {
+				return "", "", err
+			}
+		}
+	}
+	if patch := stringValue(c.Payload, "uncommittedPatch"); patch != "" {
+		if _, err := runGit(ctx, target, nil, strings.NewReader(patch), "apply", "--whitespace=nowarn", "-"); err != nil {
+			return "", "", fmt.Errorf("apply uncommitted patch: %w", err)
+		}
+	}
+	success = true
+	return target, branch, nil
+}
+
+func (r *Runtime) cleanupGitWorktree(c Command) error {
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	r.gitMu.Lock()
+	defer r.gitMu.Unlock()
+	if err := payloadKeys(c.Payload, "cwd", "branch", "force"); err != nil {
+		return err
+	}
+	branch := stringValue(c.Payload, "branch")
+	if branch != "aib/"+c.SessionID || !safeID.MatchString(c.SessionID) {
+		return errors.New("cleanup requires this session's temporary aib branch")
+	}
+	cwd, err := AllowedDirectory(r.cfg.Roots, stringValue(c.Payload, "cwd"))
+	if err != nil {
+		return err
+	}
+	container, name := filepath.Base(filepath.Dir(cwd)), filepath.Base(cwd)
+	if container != "worktrees" && container != ".aib-worktrees" || name != c.SessionID && !strings.HasSuffix(name, "-"+c.SessionID) {
+		return errors.New("cleanup requires a generated session worktree directory")
+	}
+	r.mu.Lock()
+	active := false
+	for _, session := range r.sessions {
+		rel, err := filepath.Rel(cwd, session.cwd)
+		if !session.closed && err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			active = true
+			break
+		}
+	}
+	r.mu.Unlock()
+	if active {
+		return errors.New("hibernate or close the session before removing its worktree")
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, 30*time.Second)
+	defer cancel()
+	repos, err := r.gitRepos(ctx, cwd)
+	if err != nil {
+		return err
+	}
+	if len(repos) == 0 {
+		return errors.New("no Git worktrees found")
+	}
+	if _, err := os.Lstat(filepath.Join(cwd, ".git")); errors.Is(err, os.ErrNotExist) && !boolValue(c.Payload, "force") {
+		err := filepath.WalkDir(cwd, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				for _, repo := range repos {
+					if p == repo {
+						return filepath.SkipDir
+					}
+				}
+				return nil
+			}
+			return errors.New("workspace has uncommitted files outside its repositories; request force cleanup")
+		})
+		if err != nil {
+			return err
+		}
+	}
+	commons := map[string]string{}
+	for _, repo := range repos {
+		info, err := os.Stat(filepath.Join(repo, ".git"))
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return errors.New("refusing to remove a primary repository")
+		}
+		if !boolValue(c.Payload, "force") {
+			status, err := runGit(ctx, repo, nil, nil, "status", "--porcelain")
+			if err != nil {
+				return err
+			}
+			if status != "" {
+				return errors.New("worktree has uncommitted changes; commit them or request force cleanup")
+			}
+		}
+		common, err := runGit(ctx, repo, nil, nil, "rev-parse", "--git-common-dir")
+		if err != nil {
+			return err
+		}
+		common = strings.TrimSpace(common)
+		if !filepath.IsAbs(common) {
+			common = filepath.Join(repo, common)
+		}
+		if !probePath(r.cfg.Roots, common) {
+			return errors.New("Git common directory escapes roots")
+		}
+		commons[repo] = common
+	}
+	// Children must be detached before their parent workspace is removed.
+	sort.Slice(repos, func(i, j int) bool { return len(repos[i]) > len(repos[j]) })
+	for _, repo := range repos {
+		args := []string{"--git-dir", commons[repo], "worktree", "remove"}
+		if boolValue(c.Payload, "force") {
+			args = append(args, "--force")
+		}
+		args = append(args, repo)
+		if _, err := runGit(ctx, filepath.Dir(commons[repo]), nil, nil, args...); err != nil {
+			return err
+		}
+		branches, err := runGit(ctx, filepath.Dir(commons[repo]), nil, nil, "--git-dir", commons[repo], "branch", "--list", branch)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(branches) != "" {
+			if _, err := runGit(ctx, filepath.Dir(commons[repo]), nil, nil, "--git-dir", commons[repo], "branch", "-D", branch); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := os.Lstat(cwd); err == nil {
+		return os.RemoveAll(cwd)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+type GitDiffFile struct {
+	Path      string `json:"path"`
+	Status    string `json:"status"`
+	Additions int    `json:"additions"`
+	Deletions int    `json:"deletions"`
+}
+type GitDiff struct {
+	Cwd       string        `json:"cwd"`
+	IsGitRepo bool          `json:"isGitRepo"`
+	Branch    string        `json:"branch"`
+	Worktree  bool          `json:"worktree"`
+	Files     []GitDiffFile `json:"files"`
+	Diff      string        `json:"diff"`
+	Truncated bool          `json:"truncated"`
+}
+
+type gitDiffBuffer struct {
+	buffer    bytes.Buffer
+	truncated bool
+}
+
+func (b *gitDiffBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	remaining := (256 << 10) - b.buffer.Len()
+	if n > remaining {
+		b.truncated = true
+		p = p[:remaining]
+	}
+	_, err := b.buffer.Write(p)
+	return n, err
+}
+
+func appendUntrackedFileDiff(repo, name string, diff *gitDiffBuffer) int {
+	fullPath := filepath.Join(repo, filepath.FromSlash(name))
+	info, err := os.Lstat(fullPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return 0
+	}
+	slashName := filepath.ToSlash(name)
+	if info.Size() == 0 {
+		_, _ = fmt.Fprintf(diff, "diff --git a/%s b/%s\nnew file mode 100644\n", slashName, slashName)
+		return 0
+	}
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	const maxRead = 512 << 10
+	raw, err := io.ReadAll(io.LimitReader(f, maxRead+1))
+	if err != nil {
+		return 0
+	}
+	if bytes.IndexByte(raw, 0) >= 0 {
+		_, _ = fmt.Fprintf(diff, "diff --git a/%s b/%s\nnew file mode 100644\nBinary files /dev/null and b/%s differ\n", slashName, slashName, slashName)
+		return 0
+	}
+	oversize := len(raw) > maxRead
+	if oversize {
+		raw = raw[:maxRead]
+		diff.truncated = true
+	}
+	normalized := strings.ReplaceAll(strings.ToValidUTF8(string(raw), ""), "\r\n", "\n")
+	trimmed := strings.TrimSuffix(normalized, "\n")
+	lines := strings.Split(trimmed, "\n")
+	lineCount := len(lines)
+	_, _ = fmt.Fprintf(diff, "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n", slashName, slashName, slashName, lineCount)
+	for _, line := range lines {
+		_, _ = diff.Write([]byte("+" + line + "\n"))
+	}
+	return lineCount
+}
+
+func (r *Runtime) gitDiff(c Command) (GitDiff, error) {
+	result := GitDiff{Files: []GitDiffFile{}}
+	if err := payloadKeys(c.Payload, "cwd"); err != nil {
+		return result, err
+	}
+	cwd, err := AllowedDirectory(r.cfg.Roots, stringValue(c.Payload, "cwd"))
+	if err != nil {
+		return result, err
+	}
+	result.Cwd = cwd
+	ctx, cancel := context.WithTimeout(r.ctx, 9*time.Second)
+	defer cancel()
+	repos, err := r.gitRepos(ctx, cwd)
+	if err != nil {
+		return result, err
+	}
+	var diff gitDiffBuffer
+	for _, repo := range repos {
+		result.IsGitRepo = true
+		hasHead := true
+		branch, err := runGit(ctx, repo, nil, nil, "rev-parse", "--abbrev-ref", "HEAD")
+		if err != nil {
+			hasHead = false
+			branch, err = runGit(ctx, repo, nil, nil, "symbolic-ref", "--quiet", "--short", "HEAD")
+			if err != nil {
+				branch = "HEAD"
+			}
+		}
+		if result.Branch == "" {
+			result.Branch = strings.TrimSpace(branch)
+		}
+		info, err := os.Stat(filepath.Join(repo, ".git"))
+		if err != nil {
+			return result, err
+		}
+		result.Worktree = result.Worktree || !info.IsDir()
+		status, err := runGit(ctx, repo, nil, nil, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+		if err != nil {
+			return result, err
+		}
+		counts := map[string][2]int{}
+		if hasHead {
+			numstat, err := runGit(ctx, repo, nil, nil, "diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "HEAD")
+			if err != nil {
+				return result, err
+			}
+			parts := strings.Split(numstat, "\x00")
+			for i := 0; i < len(parts); i++ {
+				fields := strings.SplitN(parts[i], "\t", 3)
+				if len(fields) != 3 {
+					continue
+				}
+				name := fields[2]
+				if name == "" && i+2 < len(parts) {
+					name = parts[i+2]
+					i += 2
+				}
+				a, _ := strconv.Atoi(fields[0])
+				d, _ := strconv.Atoi(fields[1])
+				counts[name] = [2]int{a, d}
+			}
+		}
+		rel, _ := filepath.Rel(cwd, repo)
+		if rel != "." {
+			_, _ = diff.Write([]byte("\n# Repository: " + filepath.ToSlash(rel) + "\n"))
+		}
+		if hasHead {
+			cmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=", "-C", repo, "diff", "--no-ext-diff", "--no-textconv", "HEAD")
+			cmd.Env = gitEnvironment()
+			cmd.Stdout = &diff
+			cmd.Stderr = io.Discard
+			if err := cmd.Run(); err != nil {
+				return result, fmt.Errorf("git diff failed: %w", err)
+			}
+		}
+		parts := strings.Split(status, "\x00")
+		for i := 0; i < len(parts); i++ {
+			part := parts[i]
+			if len(part) < 4 {
+				continue
+			}
+			name := part[3:]
+			st := strings.TrimSpace(part[:2])
+			count := counts[name]
+			if st == "??" {
+				count[0] = appendUntrackedFileDiff(repo, name, &diff)
+			}
+			result.Files = append(result.Files, GitDiffFile{Path: filepath.ToSlash(filepath.Join(rel, name)), Status: st, Additions: count[0], Deletions: count[1]})
+			if strings.ContainsAny(part[:2], "RC") {
+				i++
+			}
+		}
+	}
+	result.Diff = strings.ToValidUTF8(diff.buffer.String(), "")
+	result.Truncated = diff.truncated
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return result, err
+	}
+	if len(raw) > 768<<10 {
+		return result, errors.New("Git diff metadata exceeds 768 KiB; choose a narrower workspace")
+	}
+	return result, nil
+}

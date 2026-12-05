@@ -1,0 +1,33 @@
+.git
+.github
+.ace-tool
+
+# Local configuration and credentials must be provided at runtime.
+.env
+.env.*
+node-config.json
+node-config.local.json
+.agent-platform
+*.state.json*
+node-state.json*
+**/*.state.json*
+**/node-state.json*
+**/credential*.json
+**/credentials*.json
+
+# Local build/test outputs.
+bin
+dist
+coverage
+*.test
+*.out
+
+# Local session workspaces and private runtime state.
+workspaces
+tmp
+
+# Editor and system files.
+.DS_Store
+Thumbs.db
+.idea
+.vscode

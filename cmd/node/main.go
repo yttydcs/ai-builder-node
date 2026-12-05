@@ -1,0 +1,45 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"github.com/ai-builder/node/internal/platform"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+)
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("node stopped", "error", err)
+		os.Exit(1)
+	}
+}
+func run() error {
+	name := strings.ToLower(filepath.Base(os.Args[0]))
+	if name == "aib" || name == "aib.exe" {
+		return platform.RunAIB(context.Background(), os.Args[1:], os.Stdin, os.Stdout)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "aib" {
+		return platform.RunAIB(context.Background(), os.Args[2:], os.Stdin, os.Stdout)
+	}
+	configPath := os.Getenv("AI_BUILDER_NODE_CONFIG")
+	statePath := os.Getenv("AI_BUILDER_NODE_STATE")
+	if configPath == "" || statePath == "" {
+		return fmt.Errorf("set AI_BUILDER_NODE_CONFIG and AI_BUILDER_NODE_STATE to separate local JSON configuration/private state paths")
+	}
+	cfg, err := platform.LoadConfig(configPath)
+	if err != nil {
+		return err
+	}
+	node, err := platform.NewRuntime(cfg, statePath)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return node.Run(ctx)
+}
