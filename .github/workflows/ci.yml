@@ -70,8 +70,8 @@ jobs:
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
           ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
-          BASE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-          WORKER_IMAGE="${BASE_IMAGE}-worker"
+          BASE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}/node"
+          WORKER_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}/worker"
           ELIGIBLE="false"
           if [ "${GITHUB_EVENT_NAME}" = "push" ] && { [ "${GITHUB_REF}" = "refs/heads/main" ] || [[ "${GITHUB_REF}" == refs/tags/v* ]]; }; then
             ELIGIBLE="true"
