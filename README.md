@@ -1,140 +1,201 @@
+<div align="center">
+
 # AI Builder Node
 
-The native Windows/Linux execution node for the AI Builder Agent Platform. A Node enrolls with one Controller, advertises locally configured Harness executables, and owns multiple independent native conversations. It uses documented ACP v1, Codex App Server and Pi RPC over subprocess stdin/stdout. It never injects into Desktop applications or reads their private databases.
+**One control plane. Every coding agent. Every machine.**<br/>
+Node 是 AI Builder 的机器端：只走官方原生协议，不抓屏、不注入、不读私有数据库。
 
-Automatic planning/build/test/review/delivery code is preserved on `archive/auto-build-20261127` and `archive/auto-build-20261127-working`; main is a direct session control plane. Canonical cross-repository contract: `../../integration/agent-platform-contract.md`.
+[![CI](https://img.shields.io/github/actions/workflow/status/yttydcs/ai-builder-node/ci.yml?branch=main&label=CI&logo=githubactions)](https://github.com/yttydcs/ai-builder-node/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/yttydcs/ai-builder-node?sort=date&logo=github)](https://github.com/yttydcs/ai-builder-node/releases/latest) [![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](go.mod) [![GHCR](https://img.shields.io/badge/GHCR-node%20%7C%20worker-2496ED?logo=docker&logoColor=white)](https://github.com/yttydcs/ai-builder-node/releases/tag/v0.0.0) [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 
-## Run
+[**Controller**](https://github.com/yttydcs/ai-builder-controller) · [**Node**](https://github.com/yttydcs/ai-builder-node) · [**Dashboard**](https://github.com/yttydcs/ai-builder-dashboard) · [**Why AI Builder?**](https://github.com/yttydcs/ai-builder-controller#why-ai-builder)
 
-Requires Go 1.24+ to build. Harness executables and their provider authentication are installed/configured by the owner, separately. Discovery checks executable resolution only: it never installs packages, signs in, or sends a paid model request. An available executable is **not** proof of login/provider readiness. Startup/authentication failures are returned to the session explicitly.
+</div>
 
-Executable discovery runs asynchronously for each profile and caches its result for one minute. Explicit profiles override matching built-in IDs, while remaining presets are discovered automatically. Set `disableAutoDiscovery:true` for explicit-profile/PATH-only behavior. A slow PATH entry does not hold the session lock or block heartbeats; pending discovery is shown as unavailable with an explicit reason. Prefer absolute executable paths on unattended machines.
+**The machine-side half of AI Builder.** One Go binary per Windows/Linux machine (or Kubernetes worker) that discovers your installed coding agents and drives them over their **documented stdio protocols** (ACP v1, Codex App Server, Pi RPC). It never scrapes TUIs, injects into desktop apps, or reads private databases. Provider sign-in and workspaces stay with the execution environment.
 
-Automatic lookup prefers PATH, then checks bounded standard user/system bin directories, Windows npm/Bun/Scoop/WinGet links, `%LOCALAPPDATA%/agy/bin` and at most 32 NVM installation directories at a fixed depth. Linux includes `~/.local/bin`. It never scans the whole disk, starts every installed CLI, reads authentication stores, or treats a workspace-local executable as trusted PATH discovery. A Claude executable alone is not a ready ACP adapter: `claude-agent-acp` must be installed/configured separately. Non-standard installations remain configurable with an absolute executable path.
+**中文简介** · Windows／Linux 原生编程 Agent 执行端，支持 Kubernetes Worker 与 `aib` CLI。通过公开协议启动和管理会话，具备持久化 Outbox 与进程树生命周期管理，网络恢复后继续投递结果。
 
-Create a local config (paths must exist):
+| Component | Responsibility |
+| --- | --- |
+| **Node** | Device enrollment, Harness subprocesses, durable result delivery, OS process-tree ownership, and `aib` CLI |
+| [**Controller**](https://github.com/yttydcs/ai-builder-controller) | Account and project scope, queued commands, persistent session history, data tables, and storage |
+| [**Dashboard**](https://github.com/yttydcs/ai-builder-dashboard) | Device enrollment, native catalogs, dockable workspace, and session controls |
 
-```json
-{
-  "controllerUrl": "http://127.0.0.1:24000",
-  "name": "windows-workstation",
-  "roots": ["D:/projects"],
-  "capacity": 4,
-  "harnesses": [
-    {"id":"codex","name":"Codex","protocol":"codex-app-server","command":"codex","args":["app-server","--listen","stdio://"]},
-    {"id":"antigravity","name":"Antigravity CLI","protocol":"acp","command":"agy","args":["acp"]},
-    {"id":"claude","name":"Claude ACP","protocol":"acp","command":"claude-agent-acp","args":[]},
-    {"id":"opencode","name":"OpenCode","protocol":"acp","command":"opencode","args":["acp"]},
-    {"id":"copilot","name":"Copilot CLI","protocol":"acp","command":"copilot","args":["--acp","--stdio"]},
-    {"id":"qwen","name":"Qwen Code","protocol":"acp","command":"qwen","args":["--acp"]},
-    {"id":"pi","name":"Pi","protocol":"pi-rpc","command":"pi","args":["--mode","rpc"],"startupTimeoutSeconds":120}
-  ]
-}
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["Dashboard"] <-->|"Session API"| C["Controller"]
+    N["Windows or Linux Node<br/>Host or Kubernetes worker"] -->|"Outbound heartbeat and polling"| C
+    C -->|"Commands in poll responses"| N
+    N -->|"Acknowledgements and event replay"| C
+    N <--> D["Private command state and outbox"]
+    N <-->|"ACP v1"| A["ACP Harnesses"]
+    N <-->|"Codex App Server"| B["Codex"]
+    N <-->|"Pi RPC"| P["Pi"]
 ```
 
-The seven profiles above are also used when `harnesses` is omitted. Generic ACP profiles use the same schema. `command` and `args` are trusted **local configuration**; HTTP clients cannot override executable, arguments, environment or protocol. Use an absolute executable path for unattended execution. Windows npm `.cmd` shims are supported through a hidden `cmd.exe` with shell expansion/operators rejected. For unusual arguments use a native executable, or `node.exe` with the explicit JavaScript entrypoint and argument array. Prompt text always travels through the protocol pipe, never through shell arguments.
+## 60-second quick start
 
-Each local Harness profile may set `startupTimeoutSeconds`: omitted/zero means 30 seconds; explicit values must be 1..180. The automatic Pi preset uses 120 seconds: measured local startup took about 44 seconds for Pi opening with its existing extensions and selected model. Explicit profiles override presets, so they must include their desired budget. Native catalog refresh uses this startup budget plus 10 seconds, at most 190 seconds; history inspection remains bounded to 25 seconds. Earlier caller cancellation still wins. Changing the operational budget preserves existing native ownership bindings.
+With the Controller running and the first owner account initialized, open **Devices (设备)** in the Dashboard and create a one-time device enrollment token. For a live turn, install and sign in to a supported Harness in the environment that runs the Node. The first build or provider sign-in can take longer. [Controller quick start](https://github.com/yttydcs/ai-builder-controller#60-second-quick-start)
 
-Antigravity runs `agy acp` through the public ACP adapter; use the ordinary local OS user whose native AGY CLI is already installed and signed in. AGY owns its cached authentication and native sessions. The platform does not copy credentials, read private stores or introduce a Host bridge, and capabilities/models/commands are advertised only after public negotiation.
+### Docker
 
-```powershell
-go build -o node.exe ./cmd/node
-$env:AI_BUILDER_NODE_CONFIG = 'C:\Users\you\AppData\Local\AIBuilder\node-config.json'
-$env:AI_BUILDER_NODE_STATE = 'C:\Users\you\AppData\Local\AIBuilder\private\node-state.json'
-$env:AI_BUILDER_ENROLLMENT_TOKEN = '<one-time token from Controller>'
-.\node.exe
-```
+The worker image packages Harnesses and generates its Node config. This local example builds a Codex-only Linux/amd64 worker and connects it to the `ai-builder-demo` network created by the Controller Docker example.
 
 ```sh
-go build -o node ./cmd/node
-export AI_BUILDER_NODE_CONFIG="$HOME/.config/ai-builder/node-config.json"
-export AI_BUILDER_NODE_STATE="$HOME/.local/state/ai-builder/node-state.json"
-export AI_BUILDER_ENROLLMENT_TOKEN='<one-time token from Controller>'
-./node
+git clone --depth 1 --branch v0.0.0 https://github.com/yttydcs/ai-builder-node.git
+cd ai-builder-node
+docker build --platform linux/amd64 -f Dockerfile.agent-worker \
+  --build-arg INSTALL_CLAUDE=0 --build-arg INSTALL_ANTIGRAVITY=0 \
+  --build-arg INSTALL_OPENCODE=0 --build-arg INSTALL_COPILOT=0 \
+  --build-arg INSTALL_QWEN=0 --build-arg INSTALL_PI=0 \
+  -t ai-builder-worker:local .
 ```
 
-Create the enrollment token from the dashboard/Admin API. After enrollment the Node persists its own machine ID/token; remove `AI_BUILDER_ENROLLMENT_TOKEN` from the launch environment and reuse the same state path. Never put state/credentials under allowed workspace roots, in a repository or a container image. A corrupt/foreign state file fails explicitly instead of being reset. Restrict state to the same OS user (Unix `0600`, protected Windows ACL). Only one process should own a state file.
+Paste the one-time token at the hidden prompt. In a second terminal, open `docker exec -it ai-builder-worker sh` and complete Codex sign-in as the worker user. The volumes retain the worker's identity, Harness home, and workspace.
 
-`controllerUrl` is the Controller **origin**, without `/api/v1`. HTTPS is required outside loopback by default. A trusted private LAN deployment may explicitly set `"allowInsecureHTTP":true`; this sends credentials and content without transport encryption, so the owner must provide a trusted network boundary. Optional local `pollIntervalMs` defaults to 1000 (50..60000); `heartbeatIntervalMs` defaults to 5000 (100..15000).
+```sh
+worker_image=ai-builder-worker:local
 
-## Sessions and recovery
+docker run --rm -it --name ai-builder-worker --platform linux/amd64 \
+  --network ai-builder-demo \
+  -e AI_BUILDER_CONTROLLER_URL=http://ai-builder-controller:24000 \
+  -e AI_BUILDER_WORKER_NAME=docker-worker \
+  -v ai-builder-worker-home:/home/aibworker \
+  -v ai-builder-worker-workspace:/workspace \
+  --entrypoint /bin/sh "$worker_image" -ec '
+    printf "Device enrollment token: " >&2
+    stty -echo
+    IFS= read -r AI_BUILDER_ENROLLMENT_TOKEN
+    stty echo
+    printf "\n" >&2
+    export AI_BUILDER_ENROLLMENT_TOKEN
+    exec /usr/local/bin/ai-builder-worker-entrypoint.sh
+  '
+```
 
-The Node uses outbound HTTP polling, heartbeat and a versioned atomic state file. Events/results are durably queued and retried with stable IDs. Commands are recorded **before execution**, so reconnects do not replay prompts/opens/closes. A crash during a command produces an explicit unknown-outcome failure instead of executing it again. Network errors retain owned Harness processes; process lifetime is independent of the transport request. Re-enrollment after revocation requires an owner-issued new token and deliberately managed new identity/state.
+After enrollment, reuse both volumes. On later starts, omit `--entrypoint /bin/sh` and the arguments after the image to use the default entrypoint and saved identity. The example's bridge uses plain HTTP for local development. Configure the worker with a trusted HTTPS Controller origin on shared networks.
 
-Permanent Controller contract/authorization rejections stop the Node and close its owned Harnesses while preserving pending outbox data. Fix the matching protocol versions or credentials before restarting; `507 STATE_CAPACITY` requires resolving Controller history capacity. Network failures, `408`, `429` and other server errors retry. A successful HTTP response must contain `ok:true` before an outbox entry is removed.
+| Published image | Platforms and purpose |
+| --- | --- |
+| `ghcr.io/yttydcs/ai-builder-node/node:v0.0.0` | Linux/amd64 and Linux/arm64 runtime base. Supply your own Harness installation, config, state, and workspace. |
+| `ghcr.io/yttydcs/ai-builder-node/worker:v0.0.0` | Linux/amd64 worker with bundled Harnesses. With package access, pull it and use it as `worker_image` above. |
 
-Harness protocol deadlines include bounded, environment-secret-redacted stderr when available, including a CLI that remains alive without responding. A timeout does not prove a login failure: verify the installed CLI's supported ACP flag and that its own `--help`/`--version` work with empty stdin. The Node uses the bounded local startup budget and does not install packages or change authentication automatically.
+### From source on Linux
 
-Each session owns one Harness process and a canonical existing `cwd` within the locally configured roots, checked after resolving symlinks/junctions. Capacity limits independent sessions; one prompt per session is allowed. Sending another during a running turn is rejected. Interrupt, permission choices and close remain separate commands. Closing/shutdown terminates only owned processes (Linux process group; Windows process tree).
+With Go 1.26+, Git, and Python 3, start an ordinary host process. The small config uses the built-in Harness profiles and resolves the workspace to an absolute path. For a Controller on another machine, change `controllerUrl` to its HTTPS origin.
 
-Capabilities are runtime facts: ACP negotiates `protocolVersion:1` and `loadSession`; Codex uses its documented thread APIs; Pi uses its documented RPC commands. The machine profile is updated after a successful handshake. No untested mid-turn steering is advertised. ACP client filesystem read/write and terminal capabilities are false; a Harness requiring these client services receives an explicit unsupported-method response. Harnesses can still use their own local tools. Configured roots are a **launch boundary**, not an OS sandbox: run under an account/container whose permissions match the trust you grant each Harness.
+```bash
+git clone --depth 1 --branch v0.0.0 https://github.com/yttydcs/ai-builder-node.git
+cd ai-builder-node
+umask 077
+install -d -m 700 "$HOME/.config/ai-builder" "$HOME/.local/state/ai-builder" "$HOME/ai-builder-workspace"
+export AI_BUILDER_NODE_CONFIG="$HOME/.config/ai-builder/node-config.json"
+export AI_BUILDER_NODE_STATE="$HOME/.local/state/ai-builder/node-state.json"
 
-Native resume creates a **new platform session** from a recorded native ID; it does not migrate a live process. ACP uses `session/load` only when negotiated, preserving pre-response history replay. Codex uses `thread/resume`; Pi uses `switch_session` and its native `sessionFile` absolute path (not the session UUID). A new Node process has a new instance ID; Controller marks the previous instance's active sessions interrupted. Runtime handles are not assumed to survive a restart. Underlying Harness/provider versions, local authentication, plugins and session persistence remain their owner's responsibility.
+python3 - "$HOME/ai-builder-workspace" > "$AI_BUILDER_NODE_CONFIG" <<'PY'
+import json
+import sys
+from pathlib import Path
 
-## Catalogs, native history and project boundaries
+json.dump({
+    "controllerUrl": "http://127.0.0.1:24000",
+    "name": "linux-workstation",
+    "roots": [str(Path(sys.argv[1]).resolve())],
+    "capacity": 2
+}, sys.stdout)
+PY
 
-The v2 contract is `../../integration/conversation-platform-v2-contract.md`. New Nodes advertise `harness.capabilities.inspect`; old Nodes do not. A sessionless `inspect` command returns bounded typed catalogs, provider support flags and explicit warnings, durably through the existing command-result outbox. It does not submit a model turn or use an inspection ID as a conversation ID. The Node retains the 256 most recent acknowledged inspection results; an older read-only inspection can be refreshed. Unacknowledged results and all existing mutating-command deduplication records are retained.
+go build -o ai-builder-node ./cmd/node
+read -rsp "Device enrollment token: " AI_BUILDER_ENROLLMENT_TOKEN
+printf '\n'
+export AI_BUILDER_ENROLLMENT_TOKEN
+./ai-builder-node
+```
 
-- Codex reads every public `model/list` page with `includeHidden:true`, preserving the native hidden marker, plus `skills/list`, `thread/list`, `thread/read` and paginated `thread/items/list`. Its per-model reasoning choices come from `supportedReasoningEfforts` / `defaultReasoningEffort`; the native `reasoning_effort` selection is forwarded to `turn/start.effort`. Model/effort changes apply to the owned thread, never global preferences. Selected skill IDs are opaque catalog references; the Node re-fetches `skills/list` for the session directory and adds the corresponding native `skill` input. Browser-supplied skill paths are not accepted.
-- ACP remains protocol v1. Native listing requires `sessionCapabilities.list`, loading requires `loadSession`, and configurable models/thinking/modes come from actual `configOptions`. Ordinary pre-conversation reads use cached or already-owned metadata and never cold-start ACP. An explicit machine-page `forceRefresh` creates a zero-prompt owned session, optionally selects the requested native model, captures its updated options, calls negotiated public `session/close`, and always closes the owned process. A Harness without public close warns that an empty native history entry may remain. Legacy model metadata remains readable, but selection without supported configOptions is not advertised. `/` commands use native text syntax.
-- Pi RPC returns its complete configured model list, `get_commands` and known-session messages. A catalog process uses the documented `--no-session` flag for the standard Pi executable and obtains model-specific thinking choices through `get_available_thinking_levels`; `set_thinking_level` is confirmed with `get_state`, without a global persist request. It has no native session enumeration RPC, which is explicitly reported as unsupported. Pi `/skill:name` commands remain text; they are not translated into Codex structured skill references. No private session JSONL/database scanning is used.
+<details>
+<summary>Run from source on Windows with PowerShell</summary>
 
-New Nodes advertise report-level `sessionConfig:true`; old Nodes do not receive extended native configuration fields. Open/message commands may select up to 16 exact native `configOptions` identities/values. `modelId` remains separate. Options are validated as a group against the selected model, each native response is confirmed, and ACP/Pi partial failures trigger a bounded attempt to restore the prior owned-session settings. Typed `configResult` ACK metadata reports confirmed actual model/settings or explicit `unknown` independently of the turn's success. An unconfirmed configuration closes the owned runtime handle, clears active state and enters error; it cannot continue sending prompts with uncertain settings. Omitting a setting inherits the current native setting; an empty map does not reset native defaults. No universal thinking-level list is invented.
+With Go 1.26+ and Git, run from the account that owns your Harness login. Store the config and state in that account's private profile directory.
 
-`catalog` responses include `state` (`unloaded`, `ready`, `stale`), the applicable native `modelId`, fetched/attempt timestamps and safe refresh errors. Model-specific options apply only to that model; top-level options must match `catalog.modelId`. Canonical `harnessKey` identifies a confirmed adapter/vendor across machines for model pins; unknown wrappers do not borrow a display-name identity. Memory-only caches are partitioned by Node instance, resolved profile/arguments, canonical directory, project and model, with 128-entry LRU eviction. Node restart honestly returns an unloaded cache. Refresh failure, including timeout, retains last-good metadata. Catalogs have no silent 100-model cutoff: repeated cursors, more than 4096 models or more than 96 KiB of metadata fail explicitly without a partial directory.
+```powershell
+git clone --depth 1 --branch v0.0.0 https://github.com/yttydcs/ai-builder-node.git
+Set-Location ai-builder-node
+$privateDir = Join-Path $env:LOCALAPPDATA 'AIBuilder'
+$workspace = Join-Path $env:USERPROFILE 'ai-builder-workspace'
+New-Item -ItemType Directory -Path $privateDir, $workspace -Force | Out-Null
+$env:AI_BUILDER_NODE_CONFIG = Join-Path $privateDir 'node-config.json'
+$env:AI_BUILDER_NODE_STATE = Join-Path $privateDir 'node-state.json'
 
-An inspection can be cancelled through a separate sessionless `inspect_cancel` command naming the original inspection ID. It runs outside the inspection queue and cancels only that owned operation, including bounded native cleanup. Aborting a browser fetch alone is not native cancellation. Model/setting enumeration does not send a prompt or alter native authentication.
+$config = @{
+  controllerUrl = 'http://127.0.0.1:24000'
+  name = 'windows-workstation'
+  roots = @($workspace)
+  capacity = 2
+} | ConvertTo-Json
+[IO.File]::WriteAllText($env:AI_BUILDER_NODE_CONFIG, $config)
 
-Successful resource apply/rollback marks related cached catalogs stale while preserving their last-good choices. A generation check also prevents an already-running refresh from replacing that invalidation with older ready metadata. Refresh remains explicit; syncing files never restarts or changes an active native conversation.
+go build -o ai-builder-node.exe ./cmd/node
+$enrollment = Read-Host 'Device enrollment token' -AsSecureString
+$env:AI_BUILDER_ENROLLMENT_TOKEN = [System.Net.NetworkCredential]::new('', $enrollment).Password
+.\ai-builder-node.exe
+```
 
-## Personal resource synchronization
+</details>
 
-The report advertises `resourceSync:true`; account-owned sessionless `harness_sync` commands use their own worker and independent typed `syncResult` ACKs. User content remains in memory and native files; Node command state/outbox retain only command fingerprints and bounded result metadata. See [RESOURCE_SYNC.md](RESOURCE_SYNC.md) for documented Codex/Pi/Antigravity targets, safe preference merges, hash checks, private backups and explicit rollback. These file operations never submit a provider prompt.
+Check that the device is online in the Dashboard. Select its workspace and a signed-in Harness, then start a conversation. On later launches, clear `AI_BUILDER_ENROLLMENT_TOKEN` and reuse the same private state file. A downloadable Node binary is available for Windows/amd64, Linux/amd64, and Linux/arm64, with `SHA256SUMS` in the release. [Dashboard](https://github.com/yttydcs/ai-builder-dashboard) · [Node v0.0.0 release](https://github.com/yttydcs/ai-builder-node/releases/tag/v0.0.0)
 
-Module journal replay can reconcile a repeated `Handle` call with a completed or pending native replacement. The whole Runtime still uses its existing conservative crash recovery: incomplete commands become unknown outcomes, and a restarted Node has a new instance. An old instance's unfinished cloud operation requires a new preview; the platform does not automatically repeat the write or claim cross-Runtime confirmation. Preserve private recovery receipts/backups for review when an outcome is unknown.
+## Key engineering highlights
 
-ACP `session/close` releases runtime resources rather than deleting saved native history. An explicit catalog refresh may therefore leave an empty native history entry even after successful public close; the platform does not delete it or edit native private stores. Cached ordinary reads avoid repeatedly creating inspection sessions.
+### Seven built-in profiles across three protocols
 
-Codex listing requests the public `thread/list` option `useStateDbOnly:true`, verified with Codex 0.153.2. Only metadata already indexed by the Harness is listed; unindexed legacy sessions may be absent. The platform does not request an extra rollout scan/repair or read the private state database itself. A server rejecting indexed-only listing produces an explicit support warning/error; the Node never retries without the flag. A known native ID can still be validated and read through public `thread/read` even when listing is unavailable.
+| Public protocol | Built-in Harnesses and launch commands |
+| --- | --- |
+| ACP v1 over stdio | Antigravity CLI (`agy acp`), Claude (`claude-agent-acp` adapter), OpenCode (`opencode acp`), GitHub Copilot CLI (`copilot --acp --stdio`), Qwen Code (`qwen --acp`) |
+| Codex App Server over stdio | Codex (`codex app-server --listen stdio://`) |
+| Pi RPC over stdio | Pi (`pi --mode rpc`) |
 
-Every native resume must be verified. Codex reads public thread metadata before resuming. ACP can verify an ID via public scoped listing or use a previously recorded Node ownership binding. Pi can reopen only a previously recorded binding; an arbitrary absolute `sessionFile` is not authorization. Bindings include the local Harness profile fingerprint, canonical directory and project identity and survive restart. Changing a profile invalidates its previous ownership lookup.
+Configure additional ACP profiles with the local `harnesses` array. Discovery checks executable resolution. The native handshake determines supported models, settings, permissions, history, and resume. Agent integration is limited to documented subprocess and history APIs. [Example config](node-config.example.json) · [ACP v1 specification](https://agentclientprotocol.com/protocol/v1/initialization) · [Codex App Server](https://developers.openai.com/codex/app-server/) · [Pi RPC](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md)
 
-Shared project commands carry a Controller-supplied `scopeCwd`. Both requested and bound paths are resolved locally; the binding must already be a canonical real path, and v2 project commands must match it exactly. Symlink/junction aliases must be replaced with their real path when binding a project. Native histories for another project/directory are omitted or explicitly rejected. Controller account/project checks and Node launch/history checks complement one another; they are **not an OS filesystem sandbox**. A project editor who can execute a Harness is a trusted remote executor under that machine's local Harness account. Configure OS accounts/containers and native Harness policies for stronger tool/filesystem isolation.
+- **Outage-tolerant sessions.** Commands are journaled before execution. Results and event batches are persisted in an outbox and retried with stable IDs. Active Harnesses continue during transient Controller outages while their owning Node process remains alive.
+- **OS-native process ownership.** Windows creates owned Harnesses suspended and attaches a Job Object with `KILL_ON_JOB_CLOSE` before resuming them, including supported npm `.cmd` shims. Linux uses dedicated process groups for owned-process shutdown.
+- **Kubernetes execution.** Worker images run as a non-root user and enroll as Nodes. Configured cluster devices support Controller-driven worker pod reconciliation and optional persistent workspaces, within the configured namespace and Kubernetes permissions.
+- **One binary, two entry points.** Invoke `./ai-builder-node aib --help` or install the binary under the name `aib`. The CLI exposes scoped operations for sessions, memory, assets, tables, scripts, and devices according to the active identity.
 
-## Private state migration
+## Security and operational guarantees
 
-Node state v2 adds native ownership bindings while retaining machine credentials, pending commands/results, active-session recovery and the durable outbox. A v1 file is fully validated first; a private, byte-identical `node-state.json.v1.<sha256>.bak` is created before atomic v2 replacement. Existing backup contents/permissions are verified before reuse. Unknown versions or corrupt records fail without resetting the source. The v1 backup preserves the pre-upgrade snapshot, not later v2 activity.
+| Area | Contract |
+| --- | --- |
+| Launch boundary | Executable, arguments, and protocol come from trusted local profiles. Prompts travel over stdio. The Node resolves canonical working directories and verifies configured roots and exact project bindings before launch. |
+| Isolation | A project editor runs a trusted Harness under the Node user's authority. Use separate OS accounts or containers and native Harness policies to isolate workloads. |
+| Enrollment and transport | Use a one-time enrollment token and keep the resulting machine identity and state private. The Node connects outbound to a Controller origin without `/api/v1`. HTTPS is the default requirement outside loopback. |
+| Native history and permissions | Public APIs and recorded profile, directory, and project bindings guard resume. Features such as ACP list/load, Pi enumeration, and permission prompts follow the negotiated adapter support. |
+| Delivery and recovery | A transient failure retries with the same IDs. A crash mid-command leaves the outcome explicitly unknown. A process restart creates a new Node instance and interrupts old active platform sessions. Permanent Controller rejections stop the Node and retain queued outbox data. |
 
-An older Node binary must not read v2 state. For rollback, stop the Node and preserve the current private v2 file first, then restore a verified matching v1 backup using that old binary's normal recovery behavior. Never merge/replay newer commands manually. Old ACP/Pi histories without a recorded binding cannot be guessed safely: use supported public metadata discovery or keep reading their already persisted platform history.
+<details>
+<summary>Native catalogs, resource sync, and runtime maintenance</summary>
 
-## Keep a Node available
+- **Catalogs.** ACP catalog refresh is explicit, bounded, and cancellable. A zero-prompt refresh may leave an empty native history entry when the Harness lacks public session close. Codex requests indexed-only public listing and can validate a known native ID via public thread read. Pi resume requires a recorded binding. Pi exposes known-session messages through RPC. Catalog errors retain previously confirmed choices as stale.
+- **Session options.** Model and native configuration choices are tied to the actual Harness and model. The Node validates option changes as a group and reports confirmed or unknown outcomes. An unconfirmed runtime configuration closes the owned handle. Omitting settings inherits the native session's choices.
+- **Resource sync.** Supported user-scope targets use hash-guarded preview, apply, and rollback, with private backups and redacted result metadata. A restarted Node needs a new preview for unresolved former-instance operations. Sync preserves native auth and requires the Harness's normal reload behavior. [Native resource sync](RESOURCE_SYNC.md)
+- **Private state.** The v2 Node store uses an exclusive lock and validates data before migration or startup. Version-1 migration creates a verified byte-identical backup. Run unattended under the OS account that owns Harness installation and sign-in. Stop the Node and preserve its current state before restoring an older matching backup and binary.
+- **Builds.** CI tests and vets Go on Windows and Linux. Main builds the `dev` channel, `v*` tags build `stable` releases, and amd64 runtime builds use `GOAMD64=v1`. Run `ai-builder-node --version` to inspect build metadata. Protocol fixtures validate transport and recovery independently of live provider sign-in. [Workflow](https://github.com/yttydcs/ai-builder-node/actions/workflows/ci.yml) · [Releases](https://github.com/yttydcs/ai-builder-node/releases)
 
-Last negotiated capabilities are persisted under a fingerprint of the local Harness profile. A restarted Node can offer a previously supported resume without losing the button; startup still re-negotiates and explicitly rejects unsupported loads. Changing executable/arguments invalidates that cached evidence. Old owned session IDs are marked interrupted after restart. Private state has an exclusive process lock, so two Nodes cannot accidentally share one identity file.
+</details>
 
-Windows launches owned Harnesses suspended, assigns a non-inheritable Job Object with `KILL_ON_JOB_CLOSE`, then resumes the initial thread through documented Windows APIs. This includes npm `.cmd` descendants and automatically removes them when the Node owner process exits; it does not depend on `taskkill` or WMI. Linux uses a dedicated process group and closes that owned group on shutdown.
-
-Run under the same ordinary user that installed and signed into the Harnesses. Windows owners can use Task Scheduler with a hidden/background action pointing to `node.exe`, a user-owned working directory and the config/state environment; do not default to `SYSTEM`, whose profile/authentication differs. On Linux, `systemd --user` can run the binary with explicit `Environment=AI_BUILDER_NODE_CONFIG=...` and `Environment=AI_BUILDER_NODE_STATE=...`, `Restart=on-failure`, and the appropriate PATH or absolute configured executables. This project does not install services or alter sleep/login policy automatically. The execution computer must remain powered and awake.
-
-## Public protocol references
-
-- ACP v1 [initialization](https://agentclientprotocol.com/protocol/v1/initialization), [new/load](https://agentclientprotocol.com/protocol/v1/session-setup), [prompt/cancel](https://agentclientprotocol.com/protocol/v1/prompt-turn), [permissions/tools](https://agentclientprotocol.com/protocol/v1/tool-calls).
-- Antigravity [CLI ACP](https://antigravity.google/docs/cli/acp) and [ACP integration](https://antigravity.google/docs/ide/extensions/acp/): `agy acp`, protocol v1 over stdio; native local authentication remains owned by AGY.
-- ACP optional [native session listing](https://agentclientprotocol.com/protocol/v1/session-list), [session configuration/model choices](https://agentclientprotocol.com/protocol/v1/session-config-options) and [native slash commands](https://agentclientprotocol.com/protocol/v1/slash-commands) are negotiated individually.
-- [Codex App Server](https://developers.openai.com/codex/app-server/): `codex app-server --listen stdio://`, initialize/initialized, thread start/resume, turn start/interrupt, streamed items and approval requests.
-- [Claude ACP adapter](https://github.com/agentclientprotocol/claude-agent-acp): `claude-agent-acp`, package `@agentclientprotocol/claude-agent-acp`, wraps the official Claude Agent SDK. This adapter is a separate ACP project, not a claim of a native Claude CLI ACP flag.
-- [OpenCode ACP](https://opencode.ai/docs/cli/acp/): `opencode acp` (ACP v1 stdio).
-- [Copilot ACP server](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server): `copilot --acp --stdio` (public preview).
-- [Qwen settings](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/): `qwen --acp`.
-- [Pi RPC](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/rpc.md), [commands](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/rpc-commands.md): `pi --mode rpc`; prompt acknowledgement is not completion, so the adapter waits for `agent_settled`. Pi exposes no equivalent universal permission approval API; permissions remain false.
-
-## Validation
+## Develop
 
 ```sh
 go test ./...
 go vet ./...
-GOOS=linux GOARCH=amd64 go build ./cmd/node
-GOOS=windows GOARCH=amd64 go build ./cmd/node
+go run ./cmd/node aib --help
 ```
 
-Process-level peers in tests exercise ACP/Codex/Pi protocol plumbing and recovery without installing Harnesses or billing providers. They are explicit test peers, never default discovery fallbacks. CI runs tests/vet on Windows and Linux. Cross-compilation proves build portability only; it does not prove real Harness login, provider quality or OS integration. No claim that every preset has passed a live model roundtrip is made.
+[Controller API](https://github.com/yttydcs/ai-builder-controller) · [Dashboard workspace](https://github.com/yttydcs/ai-builder-dashboard)
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE).
+
+Commercial dual-licensing is available for organizations that require alternative licensing terms — contact [yttydcs@gmail.com](mailto:yttydcs@gmail.com).
