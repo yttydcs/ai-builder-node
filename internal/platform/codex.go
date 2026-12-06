@@ -582,9 +582,9 @@ func (c *Codex) approval(id any, params map[string]any, scoped bool) {
 		_ = c.publish("error", "Codex offered approval decisions this client cannot represent.", nil)
 		return
 	}
-	title := stringValue(params, "reason")
+	title := normalizePermissionTitle(stringValue(params, "reason"))
 	if title == "" {
-		title = stringValue(params, "command")
+		title = normalizePermissionTitle(stringValue(params, "command"))
 	}
 	if title == "" {
 		title = "Codex requests permission"

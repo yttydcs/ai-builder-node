@@ -7,7 +7,33 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 )
+
+func normalizePermissionTitle(raw string) string {
+	var b strings.Builder
+	prevSpace := false
+	for _, r := range strings.TrimSpace(raw) {
+		if r == 0 || (unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t') {
+			continue
+		}
+		if r == '\r' || r == '\n' || r == '\t' || r == ' ' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	out := strings.TrimSpace(b.String())
+	runes := []rune(out)
+	if len(runes) > 2000 {
+		out = string(runes[:2000]) + "…"
+	}
+	return out
+}
 
 type acpPermission struct {
 	rpcID   any
@@ -273,7 +299,7 @@ func (a *ACP) receive(m map[string]any) {
 			return
 		}
 		a.mu.Unlock()
-		title := stringValue(objectValue(params, "toolCall"), "title")
+		title := normalizePermissionTitle(stringValue(objectValue(params, "toolCall"), "title"))
 		if title == "" {
 			title = "Permission requested by ACP Harness"
 		}
