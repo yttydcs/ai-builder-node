@@ -2,8 +2,9 @@
 
 # AI Builder Node
 
-**One control plane. Every coding agent. Every machine.**<br/>
-Node 是 AI Builder 的机器端：只走官方原生协议，不抓屏、不注入、不读私有数据库。
+**English** · [简体中文](README.zh-CN.md)
+
+**One control plane. Every coding agent. Every machine.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/yttydcs/ai-builder-node/ci.yml?branch=main&label=CI&logo=githubactions)](https://github.com/yttydcs/ai-builder-node/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/yttydcs/ai-builder-node?sort=date&logo=github)](https://github.com/yttydcs/ai-builder-node/releases/latest) [![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](go.mod) [![GHCR](https://img.shields.io/badge/GHCR-node%20%7C%20worker-2496ED?logo=docker&logoColor=white)](https://github.com/yttydcs/ai-builder-node/releases/tag/v0.0.0) [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 
