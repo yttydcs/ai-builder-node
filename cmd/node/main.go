@@ -12,7 +12,18 @@ import (
 	"syscall"
 )
 
+var (
+	buildVersion = "dev"
+	buildChannel = "dev"
+	buildCommit  = ""
+	buildTime    = ""
+)
+
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-v") {
+		fmt.Printf("ai-builder-node %s (channel=%s commit=%s built=%s)\n", buildVersion, buildChannel, buildCommit, buildTime)
+		return
+	}
 	if err := run(); err != nil {
 		slog.Error("node stopped", "error", err)
 		os.Exit(1)
