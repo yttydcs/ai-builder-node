@@ -19,9 +19,14 @@ import (
 )
 
 type ownedSession struct {
+	catalogOpenID   string
+	observationMu   sync.Mutex
+	observationHash [32]byte
 	persistArchive  bool
 	archiveVendor   string
 	turnHadProgress bool
+	turnCtx         context.Context
+	turnCancel      context.CancelFunc
 	lastErrorEvent  string
 	processExited   bool
 	autoApprove     bool
@@ -40,6 +45,10 @@ type ownedSession struct {
 	catalogSnapshot catalogSnapshot
 }
 type Runtime struct {
+	quotaGeneration     map[string]string
+	observations        map[string]Event
+	observationRunning  bool
+	quotaJobs           map[accountQuotaKey]context.CancelFunc
 	gitMu               sync.Mutex
 	scriptRuns          map[string]context.CancelFunc
 	scriptDirectories   map[string]*scriptDirectoryGate
@@ -472,8 +481,10 @@ func (r *Runtime) sessionWorker(queue <-chan Command) {
 				if err != nil {
 					result["error"] = shortText(err.Error(), 2048)
 				}
-				if err := r.store.Complete(c, result); err != nil {
-					r.fail(err)
+				if completeErr := r.store.Complete(c, result); completeErr != nil {
+					r.fail(completeErr)
+				} else if err == nil && data.Action == "push" && data.Applied {
+					r.scheduleAccountQuota(c, data)
 				}
 				continue
 			}
@@ -510,9 +521,10 @@ func (r *Runtime) sessionWorker(queue <-chan Command) {
 				continue
 			}
 			if c.Type == "message" {
-				future, err := r.beginPrompt(c)
+				var confirmed NativeConfigResult
+				future, err := r.beginPromptWithConfig(c, &confirmed)
 				if err != nil {
-					r.completeCommand(c, err, false)
+					r.completeCommandWithConfig(c, err, false, confirmed)
 					continue
 				}
 				r.wg.Add(1)
@@ -523,17 +535,28 @@ func (r *Runtime) sessionWorker(queue <-chan Command) {
 					s := r.sessions[c.SessionID]
 					owned := s != nil && !s.closed
 					r.mu.Unlock()
-					r.completeCommand(c, err, owned)
+					r.completeCommandWithConfig(c, err, owned, confirmed)
 				}(c)
+			} else if c.Type == "open" {
+				var confirmed NativeConfigResult
+				err := r.openWithConfig(c, &confirmed)
+				r.completeCommandWithConfig(c, err, true, confirmed)
 			} else {
 				err := r.execute(c)
-				r.completeCommand(c, err, c.Type == "open")
+				r.completeCommand(c, err, false)
 			}
 		}
 	}
 }
 func (r *Runtime) completeCommand(c Command, err error, report bool) {
+	r.completeCommandWithConfig(c, err, report, NativeConfigResult{})
+}
+
+func (r *Runtime) completeCommandWithConfig(c Command, err error, report bool, confirmed NativeConfigResult) {
 	result := map[string]any{"ok": err == nil}
+	if confirmed.State == "confirmed" {
+		result["configResult"] = confirmed
+	}
 	var configurationError *nativeConfigurationError
 	if (c.Type == "open" || c.Type == "message") && errors.As(err, &configurationError) {
 		result["configResult"] = configurationError.Result
@@ -566,6 +589,9 @@ func (r *Runtime) completeCommand(c Command, err error, report bool) {
 		r.fail(err)
 	}
 }
+
+var errNoActiveNativeTurn = errors.New("Harness has no active turn to interrupt")
+
 func (r *Runtime) execute(c Command) error {
 	switch c.Type {
 	case "worktree_cleanup":
@@ -638,7 +664,17 @@ func (r *Runtime) execute(c Command) error {
 		if !s.caps.Interrupt {
 			return errors.New("Harness does not support interrupt")
 		}
-		return s.adapter.Interrupt(r.ctx)
+		r.mu.Lock()
+		cancelTurn := s.turnCancel
+		if cancelTurn != nil {
+			cancelTurn()
+		}
+		r.mu.Unlock()
+		err = s.adapter.Interrupt(r.ctx)
+		if cancelTurn != nil && errors.Is(err, errNoActiveNativeTurn) {
+			return nil
+		}
+		return err
 	case "permission":
 		if err := payloadKeys(c.Payload, "requestId", "optionId"); err != nil {
 			return err
@@ -715,7 +751,9 @@ func payloadKeys(p map[string]any, allowed ...string) error {
 	}
 	return nil
 }
-func (r *Runtime) open(c Command) error {
+func (r *Runtime) open(c Command) error { return r.openWithConfig(c, nil) }
+
+func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error {
 	if err := payloadKeys(c.Payload, "harnessId", "cwd", "title", "resumeSessionId", "suppressReplay", "projectId", "scopeCwd", "modelId", "configOptions", "runtimeEndpoint", "sessionToken", "worktree", "locationMode", "repoManifest", "gitCredential", "gitCredentials", "uncommittedPatch", "autoApprove", "resetAutoApprove", "persistArchive", "restoreArchive", "archiveWorktreeSource"); err != nil {
 		return err
 	}
@@ -870,7 +908,7 @@ func (r *Runtime) open(c Command) error {
 		}
 	}
 	ctx, cancel := context.WithCancel(r.ctx)
-	s := &ownedSession{persistArchive: boolValue(c.Payload, "persistArchive"), archiveVendor: accountVendor(profile), autoApprove: boolValue(c.Payload, "autoApprove"), cancel: cancel, ctx: ctx, harnessID: profile.ID, cwd: cwd, projectID: projectID, catalogSnapshot: r.catalogSnapshot(profile)}
+	s := &ownedSession{catalogOpenID: c.ID, persistArchive: boolValue(c.Payload, "persistArchive"), archiveVendor: accountVendor(profile), autoApprove: boolValue(c.Payload, "autoApprove"), cancel: cancel, ctx: ctx, harnessID: profile.ID, cwd: cwd, projectID: projectID, catalogSnapshot: r.catalogSnapshot(profile)}
 	r.lifecycleMu.Lock()
 	r.mu.Lock()
 	if _, ok := r.sessions[c.SessionID]; ok {
@@ -925,7 +963,19 @@ func (r *Runtime) open(c Command) error {
 	newAdapter := func() (Adapter, error) {
 		switch profile.Protocol {
 		case "acp":
-			return NewACP(profile, cwd, emit)
+			adapter, err := NewACP(profile, cwd, emit)
+			if err == nil {
+				acp := adapter.(*ACP)
+				acp.onCatalogUpdate = func() {
+					r.mu.Lock()
+					ready := s.ready && !s.closed && s.adapter == acp
+					r.mu.Unlock()
+					if ready {
+						r.observeCatalog(c.SessionID, s, acp)
+					}
+				}
+			}
+			return adapter, err
 		case "codex-app-server":
 			return NewCodex(profile, cwd, emit)
 		case "pi-rpc":
@@ -1027,6 +1077,8 @@ func (r *Runtime) open(c Command) error {
 		r.mu.Unlock()
 		return err
 	}
+	r.reportModelFallback(c.SessionID, s, confirmed)
+	r.collectSessionCatalog(c.SessionID, s)
 	return nil
 }
 func (r *Runtime) session(id string) (*ownedSession, error) {
@@ -1046,6 +1098,10 @@ func (r *Runtime) prompt(c Command) error {
 	return <-future
 }
 func (r *Runtime) beginPrompt(c Command) (<-chan error, error) {
+	return r.beginPromptWithConfig(c, nil)
+}
+
+func (r *Runtime) beginPromptWithConfig(c Command, confirmed *NativeConfigResult) (<-chan error, error) {
 	if err := payloadKeys(c.Payload, "text", "modelId", "skillIds", "cloudSkills", "configOptions", "controllerMessage", "autoApprove", "attachments", "fileReferences"); err != nil {
 		return nil, err
 	}
@@ -1097,11 +1153,14 @@ func (r *Runtime) beginPrompt(c Command) (<-chan error, error) {
 		r.mu.Unlock()
 		return nil, errors.New("one prompt is already running; interrupt or wait before sending another")
 	}
+	turnCtx, turnCancel := context.WithCancel(s.ctx)
+	s.turnCtx, s.turnCancel = turnCtx, turnCancel
 	s.busy = true
 	s.turnHadProgress, s.lastErrorEvent = false, ""
 	s.lastActive = time.Now()
 	r.mu.Unlock()
 	finish := func(err error) error {
+		turnCancel()
 		if archiveErr := r.persistSessionArchive(c.SessionID, s); archiveErr != nil {
 			_ = r.emit(c.SessionID, "notice", "平台会话归档暂未成功，当前 Worker 将保留原生数据并在休眠时重试。", map[string]any{"kind": "platform_archive_failed"})
 		}
@@ -1114,6 +1173,7 @@ func (r *Runtime) beginPrompt(c Command) (<-chan error, error) {
 			s.lastErrorEvent = ""
 		}
 		s.busy = false
+		s.turnCtx, s.turnCancel = nil, nil
 		s.lastActive = time.Now()
 		closed := s.closed || s.processExited
 		r.mu.Unlock()
@@ -1148,9 +1208,10 @@ func (r *Runtime) beginPrompt(c Command) (<-chan error, error) {
 	if err := r.emit(c.SessionID, "status", "", map[string]any{"status": "running"}); err != nil {
 		return nil, finish(err)
 	}
+	promptInput := PromptInput{Text: promptText, ModelID: modelID, SkillIDs: skillIDs, ConfigOptions: configOptions, Attachments: staged, FileReferences: fileReferences}
 	var future <-chan error
 	if advanced, ok := s.adapter.(promptInputAdapter); ok {
-		future, err = advanced.StartInput(s.ctx, PromptInput{Text: promptText, ModelID: modelID, SkillIDs: skillIDs, ConfigOptions: configOptions, Attachments: staged, FileReferences: fileReferences})
+		future, err = advanced.StartInput(s.ctx, promptInput)
 	} else if len(staged) > 0 || len(fileReferences) > 0 {
 		err = errors.New("Harness does not support attachment or file reference inputs")
 	} else if configOptions != nil {
@@ -1168,7 +1229,36 @@ func (r *Runtime) beginPrompt(c Command) (<-chan error, error) {
 	} else {
 		future, err = s.adapter.StartPrompt(s.ctx, promptText)
 	}
-	if err != nil {
+	recordFallback := func() bool {
+		if r.reportModelFallback(c.SessionID, s, confirmed) {
+			r.collectSessionCatalog(c.SessionID, s)
+			return true
+		}
+		return false
+	}
+	fallbackUsed := recordFallback()
+	retry := func(cause error) (<-chan error, error) {
+		adapter, ok := s.adapter.(defaultModelRetry)
+		if !ok || fallbackUsed || !modelUnavailable(cause) {
+			return nil, cause
+		}
+		r.mu.Lock()
+		allowed := !s.turnHadProgress && !s.closed && !s.processExited && classifyAccountFailure(errors.New(s.lastErrorEvent), "", false) == nil
+		r.mu.Unlock()
+		if !allowed {
+			return nil, cause
+		}
+		if err := turnCtx.Err(); err != nil {
+			return nil, err
+		}
+		fallbackUsed = true
+		next, err := adapter.retryDefaultInput(turnCtx, promptInput)
+		if err == nil {
+			recordFallback()
+		}
+		return next, err
+	}
+	if err != nil && !modelUnavailable(err) {
 		var configurationError *nativeConfigurationError
 		if errors.As(err, &configurationError) && configurationError.Result.State == "unknown" {
 			err = r.retireUnknownConfiguration(c.SessionID, s, err)
@@ -1177,7 +1267,16 @@ func (r *Runtime) beginPrompt(c Command) (<-chan error, error) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		err := <-future
+		if err == nil {
+			err = <-future
+		}
+		if modelUnavailable(err) {
+			var again <-chan error
+			again, err = retry(err)
+			if err == nil && again != nil {
+				err = <-again
+			}
+		}
 		var configurationError *nativeConfigurationError
 		if errors.As(err, &configurationError) && configurationError.Result.State == "unknown" {
 			err = r.retireUnknownConfiguration(c.SessionID, s, err)
@@ -1200,7 +1299,7 @@ func (r *Runtime) emit(sessionID, kind, text string, data map[string]any) error 
 			r.mu.Unlock()
 			return nil
 		}
-		if s.busy && (kind == "assistant_delta" || kind == "assistant_message" || kind == "tool_call" || kind == "tool_result") {
+		if s.busy && (kind == "assistant_delta" || kind == "assistant_message" || kind == "tool_call" || kind == "tool_result" || kind == "permission_request" || kind == "permission_resolved") {
 			s.turnHadProgress = true
 		}
 		if kind == "error" && (classifyAccountFailure(errors.New(s.lastErrorEvent), "", false) == nil || classifyAccountFailure(errors.New(text), "", false) != nil) {

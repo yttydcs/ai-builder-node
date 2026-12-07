@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 )
 
 // Codex uses the public app-server protocol. It never touches Desktop or native databases.
 type Codex struct {
+	modelFallbackState
 	autoApprove     bool
 	hadAutoApprove  bool
 	profile         HarnessConfig
@@ -32,6 +34,7 @@ type Codex struct {
 type codexPermission struct {
 	id        any
 	responses map[string]any
+	published chan struct{}
 }
 
 func NewCodex(profile HarnessConfig, cwd string, emit Emit) (Adapter, error) {
@@ -69,8 +72,20 @@ func (c *Codex) Open(ctx context.Context, resumeID string) (string, Capabilities
 		return fail(err)
 	}
 	method := "thread/start"
-	if _, err = c.selectedConfig(ctx, c.options.ModelID, c.options.ConfigOptions); err != nil {
+	requestedModel := c.options.ModelID
+	effective, choices, dropped, err := c.turnConfig(ctx, requestedModel, c.options.ConfigOptions)
+	fallback := requestedModel != "" && modelUnavailable(err)
+	if err != nil && !fallback {
 		return fail(err)
+	}
+	if fallback {
+		actual, err := c.fallbackConfig(ctx, requestedModel)
+		if err != nil {
+			return fail(err)
+		}
+		c.options.ModelID, c.options.ConfigOptions = actual.ModelID, actual.ConfigOptions
+	} else {
+		c.options.ConfigOptions = choices
 	}
 	params := map[string]any{"cwd": c.cwd}
 	c.mu.Lock()
@@ -83,9 +98,6 @@ func (c *Codex) Open(ctx context.Context, resumeID string) (string, Capabilities
 	}
 	c.mu.Unlock()
 	if c.options.ModelID != "" {
-		if err = requireCodexModel(ctx, w, c.options.ModelID); err != nil {
-			return fail(err)
-		}
 		params["model"] = c.options.ModelID
 	}
 	if resumeID != "" {
@@ -95,12 +107,53 @@ func (c *Codex) Open(ctx context.Context, resumeID string) (string, Capabilities
 		method = "thread/resume"
 		params["threadId"] = resumeID
 	}
+	applyEffort := func() {
+		if effort := c.options.ConfigOptions["reasoning_effort"]; effort != "" {
+			params["config"] = map[string]any{"model_reasoning_effort": effort}
+		} else {
+			delete(params, "config")
+		}
+	}
+	applyEffort()
 	result, err := w.Call(ctx, method, params)
+	if err != nil && !fallback && modelUnavailable(err) {
+		if requestedModel == "" {
+			models, listErr := readCodexModels(ctx, w)
+			if listErr != nil {
+				return fail(listErr)
+			}
+			requestedModel, _ = codexEffectiveDefaultModel(ctx, w, c.cwd, models)
+		}
+		actual, fallbackErr := c.fallbackConfig(ctx, requestedModel)
+		if fallbackErr != nil {
+			return fail(fallbackErr)
+		}
+		fallback = true
+		c.options.ModelID, c.options.ConfigOptions = actual.ModelID, actual.ConfigOptions
+		params["model"] = actual.ModelID
+		applyEffort()
+		result, err = w.Call(ctx, method, params)
+	}
 	if err != nil {
 		return fail(err)
 	}
 	thread := objectValue(result, "thread")
-	if model := stringValue(result, "model"); c.options.ModelID == "" && validateModelID(model) == nil {
+	if fallback || len(dropped) > 0 {
+		actualModel := stringValue(result, "model")
+		if actualModel == "" || (c.options.ModelID != "" && actualModel != c.options.ModelID) || (effective != "" && !fallback && actualModel != effective) {
+			return fail(errors.New("Codex did not confirm the requested fallback model"))
+		}
+		actual := codexEffectiveConfig(actualModel, result)
+		if actual.State != "confirmed" {
+			return fail(errors.New("Codex returned invalid fallback settings"))
+		}
+		c.options.ModelID, c.options.ConfigOptions = actual.ModelID, actual.ConfigOptions
+		if fallback {
+			c.recordModelFallback(requestedModel, actual)
+		} else {
+			c.recordOptionsFallback(dropped, actual)
+		}
+	} else if model := stringValue(result, "model"); c.options.ModelID == "" && validateModelID(model) == nil {
 		c.options.ModelID = model
 	}
 	id := stringValue(thread, "id")
@@ -180,6 +233,52 @@ func (c *Codex) StartConfiguredMessage(ctx context.Context, text, modelID string
 	return c.StartInput(ctx, PromptInput{Text: text, ModelID: modelID, SkillIDs: skillIDs, ConfigOptions: selected})
 }
 func (c *Codex) StartInput(ctx context.Context, prompt PromptInput) (<-chan error, error) {
+	return c.startInput(ctx, prompt, true, nil)
+}
+
+func (c *Codex) retryDefaultInput(ctx context.Context, prompt PromptInput) (<-chan error, error) {
+	rejected := prompt.ModelID
+	if rejected == "" {
+		c.mu.Lock()
+		rejected = c.options.ModelID
+		c.mu.Unlock()
+	}
+	actual, err := c.fallbackConfig(ctx, rejected)
+	if err != nil {
+		return nil, err
+	}
+	prompt.ModelID, prompt.ConfigOptions = actual.ModelID, actual.ConfigOptions
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var applied NativeConfigResult
+	done, err := c.startInput(ctx, prompt, false, &applied)
+	if err == nil {
+		c.recordModelFallback(rejected, applied)
+	}
+	return done, err
+}
+
+// An accepted turn confirms an explicit model. Only values reported by the
+// native response can confirm its effective effort.
+func codexEffectiveConfig(model string, response map[string]any) NativeConfigResult {
+	turn := objectValue(response, "turn")
+	if reported := stringValue(response, "model"); reported != "" {
+		model = reported
+	} else if reported := stringValue(turn, "model"); reported != "" {
+		model = reported
+	}
+	effort := stringValue(response, "reasoningEffort")
+	if effort == "" {
+		effort = stringValue(turn, "reasoningEffort")
+	}
+	if validConfigIdentity(effort) {
+		return confirmedNativeConfig(model, map[string]string{"reasoning_effort": effort})
+	}
+	return confirmedNativeConfig(model, nil)
+}
+
+func (c *Codex) startInput(ctx context.Context, prompt PromptInput, allowModelFallback bool, confirmation *NativeConfigResult) (<-chan error, error) {
 	text, modelID, skillIDs, selected := prompt.Text, prompt.ModelID, prompt.SkillIDs, prompt.ConfigOptions
 	c.mu.Lock()
 	if c.closed || c.wire == nil || c.nativeID == "" {
@@ -216,13 +315,15 @@ func (c *Codex) StartInput(ctx context.Context, prompt PromptInput) (<-chan erro
 		selected = cloneSelections(c.options.ConfigOptions)
 		c.mu.Unlock()
 	}
-	effort, err := c.selectedConfig(submitCtx, modelID, selected)
-	if err != nil {
-		cancel()
-		cleanup()
-		return nil, err
+	requestedModel := modelID
+	effective, selected, dropped, err := c.turnConfig(submitCtx, modelID, selected)
+	fallback := allowModelFallback && requestedModel != "" && modelUnavailable(err)
+	if fallback {
+		actual, defaultErr := c.fallbackConfig(submitCtx, requestedModel)
+		err = defaultErr
+		effective, modelID, selected = actual.ModelID, actual.ModelID, actual.ConfigOptions
 	}
-	if err := requireCodexModel(submitCtx, w, modelID); err != nil {
+	if err != nil {
 		cancel()
 		cleanup()
 		return nil, err
@@ -247,13 +348,38 @@ func (c *Codex) StartInput(ctx context.Context, prompt PromptInput) (<-chan erro
 	if modelID != "" {
 		params["model"] = modelID
 	}
-	if effort != "" {
+	if effort := selected["reasoning_effort"]; effort != "" {
 		params["effort"] = effort
 	}
 	result, err := w.Call(submitCtx, "turn/start", params)
+	if err != nil && !fallback && selected["reasoning_effort"] != "" && nativeOptionUnavailable(err) {
+		// The account may narrow its entitlements after model/list. Let the
+		// native turn select the effort when its advertised choice is rejected.
+		if !slices.Contains(dropped, "reasoning_effort") {
+			dropped = append(dropped, "reasoning_effort")
+		}
+		rejectedEffort := selected["reasoning_effort"]
+		actual, defaultErr := c.defaultConfig(submitCtx, effective)
+		if defaultErr != nil {
+			err = defaultErr
+		} else {
+			selected = actual.ConfigOptions
+			if effort := selected["reasoning_effort"]; effort != "" {
+				params["effort"] = effort
+			} else {
+				delete(params, "effort")
+			}
+			if selected["reasoning_effort"] != rejectedEffort {
+				result, err = w.Call(submitCtx, "turn/start", params)
+			}
+		}
+	}
 	cancel()
 	if err != nil {
 		cleanup()
+		if fallback && modelUnavailable(err) {
+			return nil, configurationFailure(errors.New("Codex rejected the fallback model"), NativeConfigResult{State: "unknown"})
+		}
 		if modelID != "" || selected != nil {
 			return nil, configurationFailure(err, NativeConfigResult{State: "unknown"})
 		}
@@ -264,12 +390,26 @@ func (c *Codex) StartInput(ctx context.Context, prompt PromptInput) (<-chan erro
 		cleanup()
 		return nil, errors.New("Codex did not return the active turn ID")
 	}
-	c.mu.Lock()
-	if modelID != "" {
-		c.options.ModelID = modelID
+	actual := codexEffectiveConfig(effective, result)
+	if confirmation != nil {
+		*confirmation = actual
 	}
-	if len(selected) > 0 {
+	c.mu.Lock()
+	if modelID != "" && actual.ModelID != "" {
+		c.options.ModelID = actual.ModelID
+	}
+	if fallback || len(dropped) > 0 || confirmation != nil {
+		c.options.ConfigOptions = actual.ConfigOptions
+	} else if selected != nil {
 		c.options.ConfigOptions = cloneSelections(selected)
+		if effort := actual.ConfigOptions["reasoning_effort"]; effort != "" {
+			c.options.ConfigOptions["reasoning_effort"] = effort
+		}
+	}
+	if fallback {
+		c.recordModelFallback(requestedModel, actual)
+	} else if len(dropped) > 0 {
+		c.recordOptionsFallback(dropped, actual)
 	}
 	c.turnID = turnID
 	early, completed := c.earlyTurns[turnID]
@@ -292,9 +432,6 @@ func (c *Codex) StartInput(ctx context.Context, prompt PromptInput) (<-chan erro
 		}
 		cleanup()
 		if result != nil && (modelID != "" || selected != nil) {
-			c.mu.Lock()
-			actual := confirmedNativeConfig(c.options.ModelID, c.options.ConfigOptions)
-			c.mu.Unlock()
 			result = configurationFailure(result, actual)
 		}
 		completion <- result
@@ -307,7 +444,7 @@ func (c *Codex) Interrupt(ctx context.Context) error {
 	w, id, turnID, active := c.wire, c.nativeID, c.turnID, c.turnDone != nil
 	c.mu.Unlock()
 	if !active {
-		return errors.New("Codex has no active turn to interrupt")
+		return errNoActiveNativeTurn
 	}
 	if turnID == "" {
 		return errors.New("Codex turn is still starting; retry interrupt shortly")
@@ -316,8 +453,17 @@ func (c *Codex) Interrupt(ctx context.Context) error {
 	return err
 }
 
-func (c *Codex) Permission(_ context.Context, requestID, optionID string) error {
+func (c *Codex) Permission(ctx context.Context, requestID, optionID string) error {
 	c.mu.Lock()
+	if published := c.permissions[requestID].published; published != nil {
+		c.mu.Unlock()
+		select {
+		case <-published:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		c.mu.Lock()
+	}
 	permission, ok := c.permissions[requestID]
 	w := c.wire
 	if !ok {
@@ -449,7 +595,16 @@ func (c *Codex) onMessage(message map[string]any) {
 			if detail == "" {
 				detail = "turn ended with status " + status
 			}
-			err = fmt.Errorf("Codex: %s", detail)
+			err = classifiedNativeError(objectValue(turn, "error"), stringValue(objectValue(turn, "error"), "message"), fmt.Errorf("Codex: %s", detail))
+			if modelUnavailable(err) {
+				for _, item := range arrayValue(turn, "items") {
+					value, _ := item.(map[string]any)
+					if stringValue(value, "type") != "userMessage" {
+						err = fmt.Errorf("Codex turn made progress before failing: %s", detail)
+						break
+					}
+				}
+			}
 		}
 		c.mu.Lock()
 		done := c.turnDone
@@ -487,7 +642,11 @@ func (c *Codex) onMessage(message map[string]any) {
 		if boolValue(params, "willRetry") {
 			_ = c.publish("notice", "Codex reported a recoverable error and will retry.", nil)
 		} else {
-			_ = c.publish("error", codexErrorText(objectValue(params, "error")), nil)
+			fields := objectValue(params, "error")
+			text := codexErrorText(fields)
+			if !modelUnavailable(classifiedNativeError(fields, stringValue(fields, "message"), errors.New(text))) {
+				_ = c.publish("error", text, nil)
+			}
 		}
 	case "serverRequest/resolved":
 		resolvedID := fmt.Sprint(params["requestId"])
@@ -589,16 +748,27 @@ func (c *Codex) approval(id any, params map[string]any, scoped bool) {
 	if title == "" {
 		title = "Codex requests permission"
 	}
+	published := make(chan struct{})
+	p := codexPermission{id: id, responses: responses, published: published}
+	c.mu.Lock()
+	c.permissions[key] = p
+	c.mu.Unlock()
 	_ = c.publish("permission_request", "", map[string]any{"requestId": key, "title": title, "options": options, "details": params})
 	_ = c.publish("status", "", map[string]any{"status": "waiting_permission"})
-	p := codexPermission{id: id, responses: responses}
 	c.mu.Lock()
+	close(published)
+	if _, pending := c.permissions[key]; !pending {
+		c.mu.Unlock()
+		return
+	}
+	p.published = nil
 	response, allowed := codexAutoApproveResponse(responses)
 	if !c.autoApprove || !allowed {
 		c.permissions[key] = p
 		c.mu.Unlock()
 		return
 	}
+	delete(c.permissions, key)
 	c.mu.Unlock()
 	if err := w.Reply(id, response, nil); err != nil {
 		c.mu.Lock()
@@ -636,7 +806,7 @@ func (c *Codex) SetAutoApprove(ctx context.Context, enabled bool) (resolved int,
 		c.hadAutoApprove = true
 		for key, p := range c.permissions {
 			_, allowed := codexAutoApproveResponse(p.responses)
-			if allowed {
+			if allowed && p.published == nil {
 				toReply = append(toReply, pendingReply{key, p})
 				delete(c.permissions, key)
 			}

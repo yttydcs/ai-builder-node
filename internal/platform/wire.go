@@ -151,7 +151,8 @@ func StartWire(profile HarnessConfig, cwd string, onMessage func(map[string]any)
 					r := wireResponse{result: objectValue(m, "result")}
 					if hasError {
 						b, _ := json.Marshal(m["error"])
-						r.err = fmt.Errorf("Harness RPC error: %.2000s", b)
+						fields := objectValue(m, "error")
+						r.err = classifiedNativeError(fields, stringValue(fields, "message"), fmt.Errorf("Harness RPC error: %.2000s", b))
 					}
 					select {
 					case ch <- r:
@@ -253,6 +254,9 @@ func (w *Wire) Send(m map[string]any) error {
 	return w.sendContext(ctx, m)
 }
 func (w *Wire) sendContext(ctx context.Context, m map[string]any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -262,9 +266,18 @@ func (w *Wire) sendContext(ctx context.Context, m map[string]any) error {
 		return errors.New("Harness protocol request exceeds 1 MiB")
 	}
 	result := make(chan error, 1)
+	var writing atomic.Bool
 	go func() {
 		w.writeMu.Lock()
 		defer w.writeMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			result <- err
+			return
+		}
+		if !writing.CompareAndSwap(false, true) {
+			result <- ctx.Err()
+			return
+		}
 		select {
 		case <-w.done:
 			result <- errors.New("Harness is no longer running")
@@ -278,8 +291,16 @@ func (w *Wire) sendContext(ctx context.Context, m map[string]any) error {
 	case err := <-result:
 		return err
 	case <-ctx.Done():
-		_ = w.in.Close()
-		_ = killOwnedProcess(w.cmd)
+		// A cancelled request still waiting for the write lock never touched
+		// the pipe. An in-progress write must be stopped to avoid partial JSON.
+		if !writing.CompareAndSwap(false, true) {
+			select {
+			case <-result:
+			default:
+				_ = w.in.Close()
+				_ = killOwnedProcess(w.cmd)
+			}
+		}
 		return ctx.Err()
 	case <-w.done:
 		return errors.New("Harness process disconnected while sending")

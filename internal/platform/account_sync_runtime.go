@@ -103,6 +103,7 @@ func (r *Runtime) accountSync(c Command) (AccountSyncResult, error) {
 		result.State, result.PathLabel = &state, state.PathLabel
 		result.Summary = "Local account inspected."
 		if request.Action == "pull" {
+			r.setQuotaGeneration(profile.ID, "")
 			var payload AccountPayloadEnvelope
 			payload, err = engine.Capture(ctx, profile, request.SelectedProviders)
 			if err != nil {
@@ -130,11 +131,14 @@ func (r *Runtime) accountSync(c Command) (AccountSyncResult, error) {
 		if request.AccountID != "" && request.AccountID != accountID || request.AccountVersion != 0 && request.AccountVersion != version {
 			return result, errors.New("account payload identity or version changed")
 		}
+		r.setQuotaGeneration(profile.ID, "")
 		result, err = engine.Apply(ctx, profile, payload, request.SelectedProviders, cwd)
 		result.AccountID, result.AccountVersion = accountID, version
 	case "clear":
+		r.setQuotaGeneration(profile.ID, "")
 		result, err = engine.Clear(ctx, profile, request.SelectedProviders, cwd)
 	case "rollback":
+		r.setQuotaGeneration(profile.ID, "")
 		result, err = engine.Rollback(ctx, profile, request.BackupID, cwd)
 	}
 	if result.Action == "" {

@@ -171,7 +171,10 @@ func (c *Client) FlushOne(ctx context.Context) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	_, token := c.store.Credentials()
+	id, token := c.store.Credentials()
+	if len(delivery.prefix) == 1 && (delivery.path == "/machines/"+id+"/account-quota" || legacyCatalogOnly(delivery.prefix[0])) {
+		return true, c.store.acknowledgeDelivery(delivery)
+	}
 	body := normalizeLegacyColdCatalogAck(delivery.path, delivery.body)
 	if err := c.request(ctx, http.MethodPost, delivery.path, token, body, nil); err != nil {
 		if len(delivery.prefix) == 1 || !atomicEventBatchRejection(err) {

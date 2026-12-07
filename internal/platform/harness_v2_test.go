@@ -190,7 +190,7 @@ func TestV2CodexInspectionModelsSkillsAndScopedHistory(t *testing.T) {
 	}
 }
 
-func TestV2CodexSelectedModelSkillsResumeAndUnknownReferences(t *testing.T) {
+func TestV2CodexSelectedModelSkillsResumeAndFallback(t *testing.T) {
 	ctx := nativeContext(t)
 	cwd := t.TempDir()
 	profile := v2Profile(t, "codex-app-server", "v2-peer-codex")
@@ -224,8 +224,19 @@ func TestV2CodexSelectedModelSkillsResumeAndUnknownReferences(t *testing.T) {
 	if _, err = c.StartMessage(ctx, "invalid skill", "", []string{"skill-not-offered"}); err == nil {
 		t.Fatal("accepted an arbitrary skill reference")
 	}
-	if _, err = c.StartMessage(ctx, "invalid model", "not-offered", nil); err == nil {
-		t.Fatal("accepted an unadvertised model")
+	fallbackTurn, err := c.StartMessage(ctx, "fixture fallback model", "not-offered", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-fallbackTurn; err != nil {
+		t.Fatal(err)
+	}
+	if got := sink.wait(t, "assistant_delta").text; got != "model=peer-small skill=" {
+		t.Fatalf("unexpected fallback submission %q", got)
+	}
+	fallback := c.takeModelFallback()
+	if fallback == nil || fallback.requested != "not-offered" || fallback.actual.ModelID != "peer-small" || fallback.actual.State != "confirmed" {
+		t.Fatal("fallback receipt did not reflect the submitted model", fallback)
 	}
 	foreign, _ := NewCodex(profile, cwd, newNativeSink().emit)
 	defer foreign.Close()

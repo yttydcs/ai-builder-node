@@ -62,6 +62,9 @@ func inspectPi(ctx context.Context, profile HarnessConfig, cwd string, request I
 	pi.wire = wire
 	pi.mu.Unlock()
 	close(ready)
+	if state, stateErr := pi.call(ctx, "get_state", nil); stateErr == nil {
+		pi.rememberPiDefault(state)
+	}
 	if request.ModelID != "" {
 		if err := pi.selectModel(ctx, request.ModelID); err != nil {
 			return result, err
@@ -91,20 +94,38 @@ func (p *Pi) Configure(options SessionOptions) error {
 func (p *Pi) Catalog(ctx context.Context) (InspectionResult, error) {
 	result := emptyInspection("catalog")
 	options, modelID, configErr := p.nativeConfig(ctx)
-	models, _, err := p.nativeModels(ctx, configCurrentValues(options)["thinking_level"])
+	models, _, err := p.nativeModels(ctx)
 	if err == nil {
 		result.Models = models
 		result.Capabilities.Models, result.Capabilities.ModelSelection = true, true
 	} else {
-		result.Warnings = append(result.Warnings, "Pi's configured model catalog is unavailable: "+err.Error())
+		if !unsupportedRPC(err) {
+			return result, err
+		}
+		result.Warnings = append(result.Warnings, "Pi did not advertise model choices.")
 	}
 	if configErr == nil {
-		result.ConfigOptions = options
+		p.mu.Lock()
+		defaultModel := p.defaultConfig.ModelID
+		defaultSchema := p.defaultSchema
+		defaults := p.modelDefaults[modelID]
+		p.mu.Unlock()
+		for _, model := range models {
+			if model.ID == defaultModel {
+				result.DefaultModelID = model.ID
+				break
+			}
+		}
+		result.ConfigOptions = catalogOptionDefaults(options, defaults, modelID == p.historicalModel)
 		result.Catalog = &CatalogMetadata{ModelID: modelID}
 		for i := range result.Models {
 			if result.Models[i].ID == modelID {
 				result.Models[i].IsDefault = true
-				result.Models[i].ConfigOptions = options
+				result.Models[i].ConfigOptions = result.ConfigOptions
+				result.Models[i].ConfigOptionsLoaded = true
+			} else if result.Models[i].ID == result.DefaultModelID && defaultSchema != nil {
+				result.Models[i].ConfigOptions = defaultSchema
+				result.Models[i].ConfigOptionsLoaded = true
 			}
 		}
 	} else {
@@ -140,7 +161,7 @@ func (p *Pi) Catalog(ctx context.Context) (InspectionResult, error) {
 	return result, nil
 }
 
-func (p *Pi) nativeModels(ctx context.Context, thinkingLevel string) ([]NativeModel, map[string]map[string]any, error) {
+func (p *Pi) nativeModels(ctx context.Context) ([]NativeModel, map[string]map[string]any, error) {
 	response, err := p.call(ctx, "get_available_models", nil)
 	if err != nil {
 		return nil, nil, err
@@ -162,19 +183,6 @@ func (p *Pi) nativeModels(ctx context.Context, thinkingLevel string) ([]NativeMo
 			name = key
 		}
 		entry := NativeModel{ID: key, Name: shortText(name, 256)}
-		if levels := piModelThinkingLevels(model, ""); len(levels) > 0 {
-			current := levels[0].Value
-			for _, level := range levels {
-				if level.Value == thinkingLevel {
-					current = thinkingLevel
-					break
-				}
-				if level.Value == "medium" {
-					current = "medium"
-				}
-			}
-			entry.ConfigOptions = piThinkingConfig(levels, current)
-		}
 		models = append(models, entry)
 		native[key] = map[string]any{"provider": provider, "modelId": id}
 		if len(models) > 4096 {
@@ -265,23 +273,112 @@ func (p *Pi) selectConfig(ctx context.Context, selected map[string]string) error
 	}
 	options, modelID, err := p.nativeConfig(ctx)
 	if err != nil {
-		return errors.New("Pi's current model thinking choices are unavailable")
+		return err
 	}
 	if err = validateConfigSelection(options, selected); err != nil {
 		return err
 	}
 	if _, err = p.call(ctx, "set_thinking_level", map[string]any{"level": selected["thinking_level"]}); err != nil {
-		return errors.New("Pi rejected the selected thinking level")
+		if nativeOptionUnavailable(err) {
+			return &rejectedNativeOption{id: "thinking_level", cause: err}
+		}
+		return err
 	}
 	state, err := p.call(ctx, "get_state", nil)
+	if err != nil {
+		return err
+	}
 	model := objectValue(state, "model")
-	if err != nil || stringValue(state, "thinkingLevel") != selected["thinking_level"] || stringValue(model, "provider")+"/"+stringValue(model, "id") != modelID {
+	if stringValue(state, "thinkingLevel") != selected["thinking_level"] || stringValue(model, "provider")+"/"+stringValue(model, "id") != modelID {
 		return errors.New("Pi did not confirm the selected thinking level")
 	}
 	return nil
 }
 
+func (p *Pi) rememberPiDefault(state map[string]any) {
+	model := objectValue(state, "model")
+	provider, id := stringValue(model, "provider"), stringValue(model, "id")
+	if provider == "" || id == "" {
+		return
+	}
+	values := map[string]string{}
+	if value := stringValue(state, "thinkingLevel"); validConfigIdentity(value) {
+		values["thinking_level"] = value
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.defaultConfig = confirmedNativeConfig(provider+"/"+id, values)
+	p.modelDefaults = map[string]map[string]string{p.defaultConfig.ModelID: values}
+}
+
 func (p *Pi) configureSession(ctx context.Context, modelID string, selected map[string]string) error {
+	return p.applySessionConfig(ctx, modelID, selected, false)
+}
+
+func (p *Pi) configureWithFallback(ctx context.Context, modelID string, selected map[string]string) error {
+	err := p.applySessionConfig(ctx, modelID, selected, true)
+	if modelID == "" || !modelUnavailable(err) {
+		return err
+	}
+	return p.applyDefaultModel(ctx, modelID)
+}
+
+func (p *Pi) applyDefaultModel(ctx context.Context, rejected string) error {
+	models, _, err := p.nativeModels(ctx)
+	if err != nil {
+		return err
+	}
+	defaults := p.defaultConfig
+	for i := range models {
+		models[i].IsDefault = models[i].ID == defaults.ModelID
+	}
+	model, ok := firstAvailableNativeModel(models, rejected)
+	if !ok {
+		return unavailableModel("Pi advertised no alternative model")
+	}
+	var values map[string]string
+	if model.ID == defaults.ModelID {
+		values = defaults.ConfigOptions
+	}
+	if err := p.configureSession(ctx, model.ID, values); err != nil {
+		return err
+	}
+	options, current, err := p.nativeConfig(ctx)
+	if err != nil {
+		return err
+	}
+	actual := confirmedNativeConfig(current, configCurrentValues(options))
+	if actual.State != "confirmed" || actual.ModelID != model.ID {
+		return errors.New("Pi did not confirm the fallback model")
+	}
+	p.recordModelFallback(rejected, actual)
+	return nil
+}
+
+func (p *Pi) retryDefaultInput(ctx context.Context, input PromptInput) (<-chan error, error) {
+	rejected := input.ModelID
+	if rejected == "" {
+		_, current, err := p.nativeConfig(ctx)
+		if err != nil {
+			return nil, err
+		}
+		rejected = current
+	}
+	if err := p.applyDefaultModel(ctx, rejected); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		p.takeModelFallback()
+		return nil, err
+	}
+	future, err := p.startPromptInput(ctx, input)
+	if err != nil {
+		p.takeModelFallback()
+	}
+	return future, err
+}
+
+func (p *Pi) applySessionConfig(ctx context.Context, modelID string, selected map[string]string, tolerate bool) error {
 	if len(selected) == 0 {
 		err := p.selectModel(ctx, modelID)
 		if err != nil && modelID != "" {
@@ -291,18 +388,72 @@ func (p *Pi) configureSession(ctx context.Context, modelID string, selected map[
 	}
 	oldOptions, oldModel, err := p.nativeConfig(ctx)
 	if err != nil {
-		return configurationFailure(errors.New("Pi's current model configuration could not be inspected before changing settings"), NativeConfigResult{State: "unknown"})
+		return configurationFailure(err, NativeConfigResult{State: "unknown"})
 	}
 	oldValues := configCurrentValues(oldOptions)
-	if modelID == "" || modelID == oldModel {
+	if !tolerate && (modelID == "" || modelID == oldModel) {
 		if err := validateConfigSelection(oldOptions, selected); err != nil {
 			oldValues["model"] = oldModel
 			return nativeConfigFailure(err, true, oldValues)
 		}
 	}
-	err = p.selectModel(ctx, modelID)
+	requestedEffort := selected["thinking_level"]
+	// Reapplying the active historical model can reset its current effort,
+	// even when we only need to validate a proposed setting.
+	if !tolerate || modelID != oldModel || oldModel != p.historicalModel {
+		err = p.selectModel(ctx, modelID)
+	}
+	var dropped []string
+	var defaults map[string]string
+	if err == nil && tolerate {
+		var options []NativeConfigOption
+		var current string
+		options, current, err = p.nativeConfig(ctx)
+		if err == nil {
+			p.mu.Lock()
+			if p.modelDefaults == nil {
+				p.modelDefaults = map[string]map[string]string{}
+			}
+			if _, known := p.modelDefaults[current]; !known && current != oldModel && current != p.historicalModel {
+				p.modelDefaults[current] = configCurrentValues(options)
+			}
+			defaults = p.modelDefaults[current]
+			p.mu.Unlock()
+			selected, dropped = compatibleModelOptions(options, selected, "thinking_level")
+			for _, id := range dropped {
+				if value := defaults[id]; value != "" && validateConfigSelection(options, map[string]string{id: value}) == nil {
+					selected[id] = value
+				}
+			}
+		}
+	}
 	if err == nil {
-		err = p.selectConfig(ctx, selected)
+		if tolerate {
+			dropped, err = applyCompatibleNativeOptions(func(values map[string]string) error { return p.selectConfig(ctx, values) }, selected, defaults, dropped)
+		} else {
+			err = p.selectConfig(ctx, selected)
+		}
+	}
+	recoverEffort := oldModel == p.historicalModel && (modelID == "" || modelID == oldModel) && needsHistoricalEffortReset(dropped, selected, "thinking_level")
+	if err == nil && recoverEffort {
+		err = p.recoverHistoricalEffort(ctx, oldModel, requestedEffort, selected)
+	}
+	if err == nil && len(dropped) > 0 {
+		options, current, readErr := p.nativeConfig(ctx)
+		if readErr != nil {
+			err = readErr
+		} else {
+			values := configCurrentValues(options)
+			if recoverEffort && usableCurrentEffort(options, "thinking_level", requestedEffort) == "" {
+				delete(values, "thinking_level")
+			}
+			actual := confirmedNativeConfig(current, values)
+			if actual.State != "confirmed" {
+				err = errors.New("Pi did not confirm the model configuration")
+			} else {
+				p.recordOptionsFallback(dropped, actual)
+			}
+		}
 	}
 	if err == nil {
 		return nil
@@ -322,6 +473,35 @@ func (p *Pi) configureSession(ctx context.Context, modelID string, selected map[
 	return nativeConfigFailure(err, restored, actual)
 }
 
+func (p *Pi) recoverHistoricalEffort(ctx context.Context, modelID, rejected string, selected map[string]string) error {
+	options, current, err := p.nativeConfig(ctx)
+	if err != nil {
+		return err
+	}
+	if current != modelID {
+		return errors.New("Pi changed the native model while applying its configuration")
+	}
+	if usableCurrentEffort(options, "thinking_level", rejected) != "" {
+		return nil
+	}
+	if err := p.selectModel(ctx, modelID); err != nil {
+		return err
+	}
+	options, current, err = p.nativeConfig(ctx)
+	if err != nil {
+		return err
+	}
+	if current != modelID {
+		return errors.New("Pi did not confirm the model while resetting historical effort")
+	}
+	if usableCurrentEffort(options, "thinking_level", rejected) == "" {
+		if replacement := availableEffortFallback(options, "thinking_level", rejected); replacement != "" {
+			selected["thinking_level"] = replacement
+		}
+	}
+	return p.selectConfig(ctx, selected)
+}
+
 func (p *Pi) selectModel(ctx context.Context, modelID string) error {
 	if modelID == "" {
 		return nil
@@ -329,17 +509,20 @@ func (p *Pi) selectModel(ctx context.Context, modelID string) error {
 	if err := validateModelID(modelID); err != nil {
 		return err
 	}
-	_, native, err := p.nativeModels(ctx, "")
+	_, native, err := p.nativeModels(ctx)
 	if err != nil {
-		return errors.New("Pi model selection could not be verified against its public catalog")
+		return err
 	}
 	params, ok := native[modelID]
 	if !ok {
-		return errors.New("selected model was not advertised by Pi")
+		if len(native) == 0 {
+			return errors.New("Pi did not advertise model choices")
+		}
+		return unavailableModel("selected model was not advertised by Pi")
 	}
 	selected, err := p.call(ctx, "set_model", params)
 	if err != nil {
-		return errors.New("Pi rejected the selected model")
+		return err
 	}
 	if stringValue(selected, "provider") != stringValue(params, "provider") || stringValue(selected, "id") != stringValue(params, "modelId") {
 		return errors.New("Pi did not confirm the selected model")
@@ -358,7 +541,7 @@ func (p *Pi) StartInput(ctx context.Context, input PromptInput) (<-chan error, e
 	if len(skillIDs) != 0 {
 		return nil, errors.New("Pi skills use native /skill:name text commands, not Codex skill references")
 	}
-	if err := p.configureSession(ctx, modelID, selected); err != nil {
+	if err := p.configureWithFallback(ctx, modelID, selected); err != nil {
 		return nil, err
 	}
 	future, err := p.startPromptInput(ctx, input)

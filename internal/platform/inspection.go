@@ -24,7 +24,9 @@ type InspectionRequest struct {
 	Limit           int    `json:"limit,omitempty"`
 	ProjectID       string `json:"projectId,omitempty"`
 	ScopeCwd        string `json:"scopeCwd,omitempty"`
+	SessionID       string `json:"sessionId,omitempty"`
 	ForceRefresh    bool   `json:"forceRefresh,omitempty"`
+	AllowColdProbe  bool   `json:"allowColdProbe,omitempty"`
 	ModelID         string `json:"modelId,omitempty"`
 }
 
@@ -39,12 +41,13 @@ type InspectionCapabilities struct {
 }
 
 type NativeModel struct {
-	ID            string               `json:"id"`
-	Name          string               `json:"name"`
-	Description   string               `json:"description,omitempty"`
-	IsDefault     bool                 `json:"isDefault,omitempty"`
-	Hidden        bool                 `json:"hidden,omitempty"`
-	ConfigOptions []NativeConfigOption `json:"configOptions,omitempty"`
+	ConfigOptionsLoaded bool                 `json:"configOptionsLoaded,omitempty"`
+	ID                  string               `json:"id"`
+	Name                string               `json:"name"`
+	Description         string               `json:"description,omitempty"`
+	IsDefault           bool                 `json:"isDefault,omitempty"`
+	Hidden              bool                 `json:"hidden,omitempty"`
+	ConfigOptions       []NativeConfigOption `json:"configOptions,omitzero"`
 }
 
 type InputToken struct {
@@ -74,6 +77,7 @@ type NativeSessionDetail struct {
 }
 
 type InspectionResult struct {
+	DefaultModelID string                 `json:"defaultModelId,omitempty"`
 	Kind           string                 `json:"kind"`
 	Capabilities   InspectionCapabilities `json:"capabilities"`
 	Models         []NativeModel          `json:"models"`
@@ -82,7 +86,7 @@ type InspectionResult struct {
 	NativeSession  *NativeSessionDetail   `json:"nativeSession,omitempty"`
 	NextCursor     string                 `json:"nextCursor,omitempty"`
 	Warnings       []string               `json:"warnings,omitempty"`
-	ConfigOptions  []NativeConfigOption   `json:"configOptions,omitempty"`
+	ConfigOptions  []NativeConfigOption   `json:"configOptions,omitzero"`
 	Catalog        *CatalogMetadata       `json:"catalog,omitempty"`
 	HarnessKey     string                 `json:"harnessKey,omitempty"`
 	Account        *NativeAccount         `json:"account,omitempty"`
@@ -144,7 +148,10 @@ func decodeInspection(payload map[string]any) (InspectionRequest, error) {
 	}
 	_, hasRefresh := payload["forceRefresh"]
 	_, hasModel := payload["modelId"]
-	if request.Kind != "catalog" && (hasRefresh || hasModel) {
+	if request.SessionID != "" && !safeID.MatchString(request.SessionID) {
+		return request, errors.New("invalid inspection session identity")
+	}
+	if request.Kind != "catalog" && (hasRefresh || hasModel || request.SessionID != "" || request.AllowColdProbe) {
 		return request, errors.New("forceRefresh and modelId are only valid for catalog inspection")
 	}
 	if raw, exists := payload["forceRefresh"]; exists {
@@ -350,7 +357,22 @@ func (r *Runtime) inspection(c Command) (InspectionResult, error) {
 		return InspectionResult{}, context.Canceled
 	}
 	if request.Kind == "catalog" {
-		return r.catalogInspection(ctx, profile, cwd, request)
+		if request.SessionID != "" && !request.ForceRefresh {
+			if result, ok := r.liveSessionCatalog(ctx, request, cwd); ok {
+				return result, nil
+			}
+		}
+		if request.AllowColdProbe && request.ModelID != "" {
+			request.ForceRefresh = true
+			return r.catalogInspection(ctx, profile, cwd, request)
+		}
+		result, err := r.catalogInspection(ctx, profile, cwd, request)
+		if err == nil && request.AllowColdProbe && !request.ForceRefresh &&
+			(result.Catalog == nil || result.Catalog.State != "ready") {
+			request.ForceRefresh = true
+			return r.catalogInspection(ctx, profile, cwd, request)
+		}
+		return result, err
 	}
 	result, err := inspectNative(ctx, profile, cwd, request)
 	if err != nil {

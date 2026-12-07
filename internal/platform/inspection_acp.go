@@ -197,7 +197,23 @@ func (a *ACP) Catalog(context.Context) (InspectionResult, error) {
 	result.Tokens = append(result.Tokens, a.tokens...)
 	result.Capabilities = a.inspectionCaps
 	result.ConfigOptions = append([]NativeConfigOption(nil), a.configOptions...)
-	result.Catalog = &CatalogMetadata{ModelID: currentCatalogModel(a.models)}
+	modelID := currentCatalogModel(a.models)
+	for _, model := range result.Models {
+		if model.ID == a.defaultConfig.ModelID {
+			result.DefaultModelID = model.ID
+			break
+		}
+	}
+	result.Catalog = &CatalogMetadata{ModelID: modelID}
+	for i := range result.Models {
+		if result.Models[i].ID == modelID {
+			result.Models[i].ConfigOptions = catalogOptionDefaults(a.configOptions, a.modelDefaults[modelID], modelID == a.historicalModel)
+			result.Models[i].ConfigOptionsLoaded = true
+		} else if result.Models[i].ID == result.DefaultModelID && a.defaultSchema != nil {
+			result.Models[i].ConfigOptions = a.defaultSchema
+			result.Models[i].ConfigOptionsLoaded = true
+		}
+	}
 	result.HarnessKey = canonicalHarnessKey(a.profile, a.agentName)
 	if !result.Capabilities.Models {
 		result.Warnings = append(result.Warnings, "This ACP session did not advertise model choices; native defaults remain in effect.")
@@ -248,6 +264,9 @@ func (a *ACP) acceptSettings(value map[string]any) {
 	_, hasConfig := value["configOptions"]
 	_, hasModels := value["models"]
 	if hasConfig || hasModels {
+		if hasConfig {
+			a.configRevision++
+		}
 		a.configErr = nil
 		a.configOptions = options
 		a.models = models
@@ -287,7 +306,10 @@ func (a *ACP) applyConfigValues(ctx context.Context, selected map[string]string)
 		}
 		response, err := a.wire.Call(ctx, "session/set_config_option", map[string]any{"sessionId": id, "configId": option.ID, "value": value})
 		if err != nil {
-			return errors.New("ACP rejected the selected native configuration")
+			if nativeOptionUnavailable(err) {
+				return &rejectedNativeOption{id: option.ID, cause: err}
+			}
+			return err
 		}
 		a.acceptSettings(response)
 		a.mu.Lock()
@@ -324,11 +346,88 @@ func (a *ACP) applyConfigValues(ctx context.Context, selected map[string]string)
 }
 
 func (a *ACP) configureSession(ctx context.Context, modelID string, selected map[string]string) error {
+	return a.applySessionConfig(ctx, modelID, selected, false)
+}
+
+func (a *ACP) configureWithFallback(ctx context.Context, modelID string, selected map[string]string) error {
+	err := a.applySessionConfig(ctx, modelID, selected, true)
+	if modelID == "" || !modelUnavailable(err) {
+		return err
+	}
+	return a.applyDefaultModel(ctx, modelID)
+}
+
+func (a *ACP) applyDefaultModel(ctx context.Context, rejected string) error {
+	a.mu.Lock()
+	models := append([]NativeModel(nil), a.models...)
+	defaults := a.defaultConfig
+	before := a.configRevision
+	for i := range models {
+		models[i].IsDefault = models[i].ID == defaults.ModelID
+	}
+	a.mu.Unlock()
+	model, ok := firstAvailableNativeModel(models, rejected)
+	if !ok {
+		return unavailableModel("ACP advertised no alternative model")
+	}
+	var options map[string]string
+	if model.ID == defaults.ModelID {
+		options = defaults.ConfigOptions
+	}
+	if err := a.configureSession(ctx, model.ID, options); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	actual := a.confirmFallbackSettings(before)
+	a.mu.Unlock()
+	if actual.State != "confirmed" || actual.ModelID != model.ID {
+		return errors.New("ACP did not confirm the fallback model")
+	}
+	a.recordModelFallback(rejected, actual)
+	return nil
+}
+
+func (a *ACP) retryDefaultInput(ctx context.Context, input PromptInput) (<-chan error, error) {
+	rejected := input.ModelID
+	if rejected == "" {
+		a.mu.Lock()
+		rejected = currentCatalogModel(a.models)
+		a.mu.Unlock()
+	}
+	if rejected == "" {
+		return nil, errors.New("ACP did not identify the rejected model")
+	}
+	if err := a.applyDefaultModel(ctx, rejected); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		a.takeModelFallback()
+		return nil, err
+	}
+	future, err := a.startPromptInput(ctx, input)
+	if err != nil {
+		a.takeModelFallback()
+	}
+	return future, err
+}
+
+// ACP can confirm a resumed option only from fresh configuration metadata.
+// Without a read RPC, a model-only receipt is the supported partial result.
+func (a *ACP) confirmFallbackSettings(before uint64) NativeConfigResult {
+	model := currentCatalogModel(a.models)
+	if a.configRevision == before && model == a.historicalModel {
+		return confirmedNativeConfig(model, nil)
+	}
+	return confirmedNativeConfig(model, configCurrentValues(a.configOptions))
+}
+
+func (a *ACP) applySessionConfig(ctx context.Context, modelID string, selected map[string]string, tolerate bool) error {
 	if modelID == "" && len(selected) == 0 {
 		return nil
 	}
 	a.mu.Lock()
 	oldModel := currentCatalogModel(a.models)
+	before := a.configRevision
 	oldValues := configCurrentValues(a.configOptions)
 	oldOptions := append([]NativeConfigOption(nil), a.configOptions...)
 	configErr := a.configErr
@@ -336,15 +435,47 @@ func (a *ACP) configureSession(ctx context.Context, modelID string, selected map
 	if configErr != nil {
 		return configurationFailure(configErr, NativeConfigResult{State: "unknown"})
 	}
-	if modelID == "" || modelID == oldModel {
+	if !tolerate && (modelID == "" || modelID == oldModel) {
 		if err := validateConfigSelection(oldOptions, selected); err != nil {
 			oldValues["model"] = oldModel
 			return nativeConfigFailure(err, true, oldValues)
 		}
 	}
+	requestedEffort := selected["thought_level"]
 	err := a.selectModel(ctx, modelID)
+	var dropped []string
+	var defaults map[string]string
+	if err == nil && tolerate {
+		a.mu.Lock()
+		current := currentCatalogModel(a.models)
+		if a.modelDefaults == nil {
+			a.modelDefaults = map[string]map[string]string{}
+		}
+		if _, known := a.modelDefaults[current]; !known && current != oldModel && current != a.historicalModel {
+			a.modelDefaults[current] = configCurrentValues(a.configOptions)
+		}
+		defaults = a.modelDefaults[current]
+		selected, dropped = compatibleModelOptions(a.configOptions, selected, "thought_level")
+		for _, id := range dropped {
+			if value := a.modelDefaults[current][id]; value != "" {
+				reset := map[string]string{id: value}
+				if validateConfigSelection(a.configOptions, reset) == nil {
+					selected[id] = value
+				}
+			}
+		}
+		a.mu.Unlock()
+	}
 	if err == nil {
-		err = a.applyConfigValues(ctx, selected)
+		if tolerate {
+			dropped, err = applyCompatibleNativeOptions(func(values map[string]string) error { return a.applyConfigValues(ctx, values) }, selected, defaults, dropped)
+		} else {
+			err = a.applyConfigValues(ctx, selected)
+		}
+	}
+	recoverEffort := oldModel == a.historicalModel && (modelID == "" || modelID == oldModel) && needsHistoricalEffortReset(dropped, selected, "thought_level")
+	if err == nil && recoverEffort {
+		err = a.recoverHistoricalEffort(ctx, requestedEffort, selected)
 	}
 	if err == nil {
 		expected := modelID
@@ -359,6 +490,27 @@ func (a *ACP) configureSession(ctx context.Context, modelID string, selected map
 		}
 	}
 	if err == nil {
+		if len(dropped) > 0 {
+			a.mu.Lock()
+			actual := a.confirmFallbackSettings(before)
+			if recoverEffort {
+				// session/load and subsequent config updates report the active
+				// selection even when there is no separate default for it.
+				if active := usableCurrentEffort(a.configOptions, "thought_level", requestedEffort); active != "" {
+					if actual.ConfigOptions == nil {
+						actual.ConfigOptions = map[string]string{}
+					}
+					actual.ConfigOptions["thought_level"] = active
+				} else {
+					delete(actual.ConfigOptions, "thought_level")
+				}
+			}
+			a.mu.Unlock()
+			if actual.State != "confirmed" {
+				return configurationFailure(errors.New("ACP did not confirm the model configuration"), actual)
+			}
+			a.recordOptionsFallback(dropped, actual)
+		}
 		return nil
 	}
 	restoreCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -398,7 +550,35 @@ func (a *ACP) acceptCommands(values []any) {
 	a.mu.Unlock()
 }
 
+func (a *ACP) recoverHistoricalEffort(ctx context.Context, rejected string, selected map[string]string) error {
+	a.mu.Lock()
+	modelID := currentCatalogModel(a.models)
+	canReselect := a.modelConfigID != ""
+	active := usableCurrentEffort(a.configOptions, "thought_level", rejected)
+	a.mu.Unlock()
+	if active != "" {
+		return nil
+	}
+	if canReselect {
+		if err := a.setModel(ctx, modelID, true); err != nil {
+			return err
+		}
+	}
+	a.mu.Lock()
+	if usableCurrentEffort(a.configOptions, "thought_level", rejected) == "" {
+		if replacement := availableEffortFallback(a.configOptions, "thought_level", rejected); replacement != "" {
+			selected["thought_level"] = replacement
+		}
+	}
+	a.mu.Unlock()
+	return a.applyConfigValues(ctx, selected)
+}
+
 func (a *ACP) selectModel(ctx context.Context, modelID string) error {
+	return a.setModel(ctx, modelID, false)
+}
+
+func (a *ACP) setModel(ctx context.Context, modelID string, reselect bool) error {
 	if modelID == "" {
 		return nil
 	}
@@ -415,18 +595,21 @@ func (a *ACP) selectModel(ctx context.Context, modelID string) error {
 	known := false
 	for _, model := range models {
 		if model.ID == modelID {
-			if model.IsDefault {
+			if model.IsDefault && !reselect {
 				return nil
 			}
 			known = true
 		}
 	}
-	if configID == "" || !known {
-		return errors.New("selected model was not advertised by this ACP session")
+	if !known && len(models) > 0 {
+		return unavailableModel("selected model was not advertised by this ACP session")
+	}
+	if configID == "" {
+		return errors.New("ACP does not support public model selection in this session")
 	}
 	response, err := a.wire.Call(ctx, "session/set_config_option", map[string]any{"sessionId": id, "configId": configID, "value": modelID})
 	if err != nil {
-		return errors.New("ACP rejected the selected model")
+		return err
 	}
 	a.acceptSettings(response)
 	a.mu.Lock()
@@ -453,7 +636,7 @@ func (a *ACP) StartInput(ctx context.Context, input PromptInput) (<-chan error, 
 	if len(skillIDs) != 0 {
 		return nil, errors.New("ACP does not advertise structured skill references; use its native command syntax")
 	}
-	if err := a.configureSession(ctx, modelID, selected); err != nil {
+	if err := a.configureWithFallback(ctx, modelID, selected); err != nil {
 		return nil, err
 	}
 	future, err := a.startPromptInput(ctx, input)

@@ -142,9 +142,18 @@ func catalogFailure(previous InspectionResult, hasPrevious bool, modelID, attemp
 	if !hasPrevious {
 		previous = emptyInspection("catalog")
 	}
-	message := "Native catalog refresh failed; check local Harness startup, login and public protocol support."
-	if errors.Is(err, context.DeadlineExceeded) {
-		message = "Native catalog refresh exceeded its bounded startup budget."
+	code, message := "startup_failed", "Native catalog refresh failed; check local Harness startup."
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		code, message = "timeout", "Native catalog refresh exceeded its bounded startup budget."
+	case modelUnavailable(err):
+		code, message = "model_unavailable", "This native account no longer advertises the requested model."
+	case unsupportedRPC(err), strings.Contains(err.Error(), "did not advertise model choices"), strings.Contains(err.Error(), "did not publish a complete model catalog"):
+		code, message = "unsupported", "This Harness did not publish model choices through its public protocol."
+	default:
+		if failure := classifyAccountFailure(err, "", false); failure != nil && failure.Kind == "auth_required" {
+			code, message = "auth_required", "Sign in to the local Harness or synchronize its account before refreshing models."
+		}
 	}
 	for _, safe := range []string{
 		"native model catalog exceeds",
@@ -158,7 +167,7 @@ func catalogFailure(previous InspectionResult, hasPrevious bool, modelID, attemp
 			message = shortText(err.Error(), 1024)
 		}
 	}
-	metadata := &CatalogMetadata{State: "unloaded", ModelID: modelID, LastAttemptAt: attempt, Error: message}
+	metadata := &CatalogMetadata{State: "unloaded", Activity: "failed", ErrorCode: code, ModelID: modelID, LastAttemptAt: attempt, Error: message}
 	if hasPrevious {
 		metadata.State = "stale"
 		if previous.Catalog != nil {
@@ -471,7 +480,7 @@ func (r *Runtime) catalogInspection(ctx context.Context, profile HarnessConfig, 
 			}
 		}
 		if !known {
-			err = errors.New("requested native model is no longer present in its public catalog")
+			err = unavailableModel("requested native model is no longer present in its public catalog")
 		}
 		if result.Catalog != nil && result.Catalog.ModelID != "" && result.Catalog.ModelID != request.ModelID {
 			err = errors.New("native model changed while inspecting its configuration choices")

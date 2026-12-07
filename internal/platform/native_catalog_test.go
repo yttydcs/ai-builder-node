@@ -41,6 +41,15 @@ func TestNativeCatalogPeer(t *testing.T) {
 	send := func(v any) { _ = json.NewEncoder(os.Stdout).Encode(v) }
 	model, level, nativeMode := "small", "off", "safe"
 	legacyPi := strings.HasSuffix(mode, "legacy-pi")
+	rotated := strings.Contains(mode, "rotated")
+	preserveEffort := strings.Contains(mode, "preserve")
+	resumedEffort := "deeper"
+	if preserveEffort {
+		resumedEffort = "high"
+	}
+	if strings.HasSuffix(mode, "known-rotated-resume-pi") {
+		model, level = "reasoning", "deep"
+	}
 	piModels := map[string]map[string]any{
 		"small":     {"provider": "fixture", "id": "small", "reasoning": false},
 		"reasoning": {"provider": "fixture", "id": "reasoning", "reasoning": true},
@@ -57,10 +66,15 @@ func TestNativeCatalogPeer(t *testing.T) {
 		}}
 	}
 	blockRestore := false
+	promptCount := 0
+	var resumedFile string
 	settings := func() map[string]any {
 		levels := []any{map[string]any{"value": "off", "name": "Off"}}
 		if model == "reasoning" {
 			levels = []any{map[string]any{"value": "deep", "name": "Deep"}, map[string]any{"value": "deeper", "name": "Deeper"}}
+			if preserveEffort {
+				levels = append(levels, map[string]any{"value": "off"}, map[string]any{"value": "high"}, map[string]any{"value": "ultra"})
+			}
 		}
 		return map[string]any{"configOptions": []any{
 			map[string]any{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model, "options": []any{map[string]any{"group": "Fixture", "options": []any{map[string]any{"value": "small", "name": "Small"}, map[string]any{"value": "reasoning", "name": "Reasoning"}}}}},
@@ -94,6 +108,9 @@ func TestNativeCatalogPeer(t *testing.T) {
 		if strings.HasSuffix(mode, "pi") {
 			switch method {
 			case "new_session":
+			case "switch_session":
+				resumedFile = stringValue(req, "sessionPath")
+				model, level = "reasoning", resumedEffort
 			case "get_available_models":
 				models := []any{}
 				if !legacyPi {
@@ -108,24 +125,35 @@ func TestNativeCatalogPeer(t *testing.T) {
 			case "set_model":
 				model = stringValue(req, "modelId")
 				if model == "reasoning" {
-					level = "deep"
+					if !rotated {
+						level = "deep"
+					}
 				} else {
 					level = "off"
 				}
 				data = piModels[model]
 			case "get_state":
-				data = map[string]any{"model": piModels[model], "thinkingLevel": level, "sessionId": "fixture-pi"}
+				data = map[string]any{"model": piModels[model], "thinkingLevel": level, "sessionId": "fixture-pi", "sessionFile": resumedFile}
 			case "get_available_thinking_levels":
 				if legacyPi {
 					send(map[string]any{"type": "response", "command": method, "success": false, "error": "Unknown command: " + method})
 					continue
 				}
 				if model == "reasoning" {
-					data["levels"] = []any{"deep", "deeper"}
+					levels := []any{"deep", "deeper"}
+					if preserveEffort {
+						levels = append(levels, "off", "high", "ultra")
+					}
+					data["levels"] = levels
 				} else {
 					data["levels"] = []any{"off"}
 				}
 			case "set_thinking_level":
+				if rotated && stringValue(req, "level") == "deeper" || preserveEffort && stringValue(req, "level") == "ultra" {
+					send(map[string]any{"type": "response", "id": req["id"], "command": method, "success": false,
+						"errorCode": "unsupported_reasoning_effort", "error": "Thinking level is not supported"})
+					continue
+				}
 				if _, err := os.Stat(filepath.Join(cwd, "reject-thinking")); err == nil && stringValue(req, "level") == "deeper" {
 					send(map[string]any{"type": "response", "id": req["id"], "command": method, "success": false, "error": "fixture rejected requested thinking"})
 					continue
@@ -137,7 +165,17 @@ func TestNativeCatalogPeer(t *testing.T) {
 					data["commands"] = []any{map[string]any{"name": "example"}}
 				}
 			case "prompt":
-				os.Exit(91)
+				if !strings.Contains(mode, "retry-pi") {
+					os.Exit(91)
+				}
+				promptCount++
+				result := map[string]any{"type": "agent_end"}
+				if promptCount == 1 {
+					result["message"] = map[string]any{"role": "assistant", "stopReason": "error", "code": "model_unavailable", "errorMessage": "model is not available for this account"}
+				} else if model != "small" {
+					os.Exit(91)
+				}
+				send(result)
 			default:
 				os.Exit(92)
 			}
@@ -154,6 +192,9 @@ func TestNativeCatalogPeer(t *testing.T) {
 				continue
 			}
 			data = map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "Antigravity ACP Server"}, "agentCapabilities": map[string]any{"sessionCapabilities": map[string]any{"close": map[string]any{}}}}
+			if strings.Contains(mode, "resume-acp") {
+				objectValue(data, "agentCapabilities")["loadSession"] = true
+			}
 		case "initialized":
 			continue
 		case "config/read":
@@ -187,6 +228,15 @@ func TestNativeCatalogPeer(t *testing.T) {
 				data["config"] = map[string]any{"model": effectiveModel}
 			}
 		case "model/list":
+			if strings.HasSuffix(mode, "retry-codex-interrupt") && promptCount == 1 {
+				_ = os.WriteFile(filepath.Join(cwd, "retry-preparing"), nil, 0600)
+				for {
+					if _, err := os.Stat(filepath.Join(cwd, "release-retry")); err == nil {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
 			if !boolValue(params, "includeHidden") {
 				os.Exit(93)
 			}
@@ -224,6 +274,9 @@ func TestNativeCatalogPeer(t *testing.T) {
 				}
 			}
 			data = map[string]any{"thread": map[string]any{"id": "fixture-thread", "cwd": cwd}, "model": model}
+			if effort := stringValue(objectValue(params, "config"), "model_reasoning_effort"); effort != "" && !strings.HasSuffix(mode, "codex-open-no-effort-confirmation") {
+				data["reasoningEffort"] = effort
+			}
 		case "session/new":
 			if strings.HasSuffix(mode, "acp-no-models") {
 				data = map[string]any{"sessionId": "metadata-only-no-models"}
@@ -248,7 +301,9 @@ func TestNativeCatalogPeer(t *testing.T) {
 				}
 				model = stringValue(params, "value")
 				if model == "reasoning" {
-					level = "deep"
+					if !rotated {
+						level = "deep"
+					}
 				} else {
 					level = "off"
 				}
@@ -262,18 +317,68 @@ func TestNativeCatalogPeer(t *testing.T) {
 				}
 				nativeMode = stringValue(params, "value")
 			} else {
+				if rotated && stringValue(params, "value") == "deeper" || preserveEffort && stringValue(params, "value") == "ultra" {
+					send(map[string]any{"jsonrpc": "2.0", "id": req["id"], "error": map[string]any{
+						"code": -32000, "message": "Thinking level is not supported", "data": map[string]any{"code": "unsupported_reasoning_effort"}}})
+					continue
+				}
 				level = stringValue(params, "value")
 			}
 			data = settings()
+		case "session/load":
+			if !strings.Contains(mode, "resume-acp") {
+				os.Exit(92)
+			}
+			model, level = "reasoning", resumedEffort
+			data = settings()
 		case "session/close":
 		case "turn/start":
+			if strings.Contains(mode, "retry-codex") {
+				promptCount++
+				id := fmt.Sprintf("fixture-turn-%d", promptCount)
+				data = map[string]any{"turn": map[string]any{"id": id}}
+				if promptCount == 1 {
+					if strings.Contains(mode, "with-progress") {
+						send(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"delta": "prior output"}})
+					}
+					send(map[string]any{"method": "turn/completed", "params": map[string]any{"turn": map[string]any{
+						"id": id, "status": "failed", "error": map[string]any{"code": "model_unavailable", "message": "model is not available for this account"},
+					}}})
+				} else {
+					if stringValue(params, "model") != "m0" || stringValue(params, "effort") != "native-deep" {
+						os.Exit(91)
+					}
+					if strings.HasSuffix(mode, "retry-codex-confirmed") {
+						data["reasoningEffort"] = "actual-effort"
+					}
+					send(map[string]any{"method": "turn/completed", "params": map[string]any{"turn": map[string]any{"id": id, "status": "completed"}}})
+				}
+				break
+			}
 			if !strings.HasSuffix(mode, "codex-turn") || stringValue(params, "effort") != "native-deep" {
 				os.Exit(96)
 			}
 			data = map[string]any{"turn": map[string]any{"id": "fixture-turn"}}
 			send(map[string]any{"method": "turn/completed", "params": map[string]any{"turn": map[string]any{"id": "fixture-turn", "status": "completed"}}})
 		case "session/prompt":
-			os.Exit(94)
+			if strings.Contains(mode, "retry-acp") {
+				promptCount++
+				if promptCount == 1 {
+					send(map[string]any{"jsonrpc": "2.0", "id": req["id"], "error": map[string]any{"code": -32000, "message": "model is not available for this account", "data": map[string]any{"code": "model_unavailable"}}})
+					continue
+				}
+				if model != "small" {
+					os.Exit(91)
+				}
+			} else if !strings.HasSuffix(mode, "acp-fallback") {
+				os.Exit(94)
+			}
+			update := settings()
+			update["sessionUpdate"] = "config_option_update"
+			for i := 0; i < 2; i++ {
+				send(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": "metadata-only", "update": update}})
+			}
+			data["stopReason"] = "end_turn"
 		default:
 			os.Exit(95)
 		}
@@ -421,14 +526,10 @@ func TestNativeCatalogPiWithoutThinkingLevelRPC(t *testing.T) {
 		switch model.ID {
 		case "kougami/kimi-k3.1-pro":
 			checkOptions(model.ConfigOptions, "high", "low", "high", "max")
-		case "fixture/reasoning":
-			checkOptions(model.ConfigOptions, "high", "off", "minimal", "low", "medium", "high")
-		case "fixture/medium-default":
-			checkOptions(model.ConfigOptions, "medium", "off", "minimal", "low", "medium")
-		case "fixture/first-default":
-			checkOptions(model.ConfigOptions, "low", "low", "xhigh", "max", "alpha", "zeta")
-		case "fixture/small":
-			checkOptions(model.ConfigOptions, "")
+		case "fixture/reasoning", "fixture/medium-default", "fixture/first-default", "fixture/small":
+			if model.ConfigOptions != nil {
+				t.Fatalf("unobserved Pi settings must be absent: %#v", model)
+			}
 		default:
 			t.Fatalf("unexpected model %q", model.ID)
 		}

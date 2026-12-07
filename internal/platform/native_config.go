@@ -27,6 +27,9 @@ type NativeConfigOption struct {
 }
 
 type CatalogMetadata struct {
+	Activity      string `json:"activity,omitempty"`
+	ErrorCode     string `json:"errorCode,omitempty"`
+	Revision      uint64 `json:"revision,omitempty"`
 	State         string `json:"state"`
 	ModelID       string `json:"modelId,omitempty"`
 	FetchedAt     string `json:"fetchedAt,omitempty"`

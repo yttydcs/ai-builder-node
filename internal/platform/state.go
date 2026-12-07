@@ -430,7 +430,7 @@ func (s *Store) nextDelivery() (outboxDelivery, bool) {
 	head := s.data.Outbox[0]
 	delivery := outboxDelivery{path: head.Path, body: append(json.RawMessage(nil), head.Body...), prefix: []Outgoing{copyItem(head)}}
 	parts, ok := deliveryEvents(head, s.data.MachineID)
-	if !ok || len(head.Body) > 1<<20 {
+	if !ok || len(head.Body) > 1<<20 || legacyCatalogOnly(head) {
 		return delivery, true
 	}
 	const prefix = `{"events":[`
@@ -440,7 +440,7 @@ func (s *Store) nextDelivery() (outboxDelivery, bool) {
 		size += len(part)
 	}
 	for _, item := range s.data.Outbox[1:] {
-		if item.Path != head.Path {
+		if item.Path != head.Path || legacyCatalogOnly(item) {
 			break
 		}
 		more, valid := deliveryEvents(item, s.data.MachineID)
@@ -500,6 +500,21 @@ func deliveryEvents(item Outgoing, machineID string) ([]json.RawMessage, bool) {
 		}
 	}
 	return events, true
+}
+
+func (s *Store) commandResultDelivered(command Command) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.data.Commands[command.ID].Complete {
+		return false
+	}
+	path := "/machines/" + command.MachineID + "/commands/" + command.ID + "/result"
+	for _, item := range s.data.Outbox {
+		if item.Path == path {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) acknowledgeDelivery(delivery outboxDelivery) error {

@@ -45,7 +45,7 @@ func inspectCodex(ctx context.Context, profile HarnessConfig, cwd string, reques
 	result = emptyInspection(request.Kind)
 	wire, _, err := startInspectionWire(ctx, profile, cwd, false)
 	if err != nil {
-		return result, errors.New("Codex inspection could not initialize; check the installed CLI and local account")
+		return result, fmt.Errorf("Codex inspection could not initialize: %w", err)
 	}
 	defer func() { err = errors.Join(err, wire.Close()) }()
 	switch request.Kind {
@@ -127,6 +127,7 @@ func codexCatalog(ctx context.Context, wire *Wire, cwd string) (InspectionResult
 	if err == nil {
 		// The catalog's recommended default can differ from the cwd's effective configuration.
 		modelID, defaultErr := codexEffectiveDefaultModel(ctx, wire, cwd, models)
+		result.DefaultModelID = currentCatalogModel(models)
 		for i := range models {
 			models[i].IsDefault = defaultErr == nil && models[i].ID == modelID
 		}
@@ -135,8 +136,10 @@ func codexCatalog(ctx context.Context, wire *Wire, cwd string) (InspectionResult
 		if defaultErr != nil {
 			result.Warnings = append(result.Warnings, defaultErr.Error())
 		}
+	} else if unsupportedRPC(err) {
+		result.Warnings = append(result.Warnings, "This Harness did not advertise model choices through model/list.")
 	} else {
-		result.Warnings = append(result.Warnings, "Native model catalog is unavailable: "+err.Error())
+		return result, err
 	}
 	tokens, _, err := readCodexSkills(ctx, wire, cwd)
 	if err == nil {
@@ -187,7 +190,7 @@ func codexEffectiveDefaultModel(ctx context.Context, wire *Wire, cwd string, mod
 			return modelID, nil
 		}
 	}
-	return "", fmt.Errorf("Native Codex default model %q is not present in its model catalog; select an available model explicitly", modelID)
+	return "", unavailableModel(fmt.Sprintf("Native Codex default model %q is not present in its model catalog; select an available model explicitly", modelID))
 }
 
 func readCodexThreadList(ctx context.Context, wire *Wire, cwd string, limit int, cursor string) (map[string]any, error) {
@@ -241,7 +244,7 @@ func readCodexModels(ctx context.Context, wire *Wire) ([]NativeModel, error) {
 					options = append(options, NativeConfigValue{Value: value, Name: value, Description: nativeDescription(stringValue(entry, "description"), 1200)})
 				}
 			}
-			native := NativeModel{ID: id, Name: name, Description: nativeDescription(stringValue(model, "description"), 1200), IsDefault: boolValue(model, "isDefault"), Hidden: boolValue(model, "hidden")}
+			native := NativeModel{ConfigOptions: []NativeConfigOption{}, ID: id, Name: name, Description: nativeDescription(stringValue(model, "description"), 1200), IsDefault: boolValue(model, "isDefault"), Hidden: boolValue(model, "hidden")}
 			if len(options) > 0 {
 				native.ConfigOptions = []NativeConfigOption{{ID: "reasoning_effort", Name: "Reasoning", Category: "thought_level", Type: "select", CurrentValue: stringValue(model, "defaultReasoningEffort"), Options: options}}
 			}
@@ -264,52 +267,89 @@ func readCodexModels(ctx context.Context, wire *Wire) ([]NativeModel, error) {
 }
 
 func (c *Codex) selectedConfig(ctx context.Context, modelID string, selected map[string]string) (string, error) {
-	if len(selected) == 0 {
-		return "", nil
+	_, choices, _, err := c.codexModelOptions(ctx, modelID, selected, false)
+	return choices["reasoning_effort"], err
+}
+
+func (c *Codex) turnConfig(ctx context.Context, modelID string, selected map[string]string) (string, map[string]string, []string, error) {
+	return c.codexModelOptions(ctx, modelID, selected, true)
+}
+
+func (c *Codex) codexModelOptions(ctx context.Context, modelID string, selected map[string]string, tolerate bool) (string, map[string]string, []string, error) {
+	if modelID == "" && len(selected) == 0 {
+		return "", selected, nil, nil
 	}
 	models, err := readCodexModels(ctx, c.wire)
 	if err != nil {
-		return "", errors.New("native model reasoning options are unavailable")
+		return "", nil, nil, err
 	}
-	if modelID == "" {
+	effectiveModel := modelID
+	if effectiveModel == "" {
 		c.mu.Lock()
-		modelID = c.options.ModelID
+		effectiveModel = c.options.ModelID
 		c.mu.Unlock()
-	}
-	if modelID == "" {
-		modelID, err = codexEffectiveDefaultModel(ctx, c.wire, c.cwd, models)
-		if err != nil {
-			return "", err
+		if effectiveModel == "" {
+			effectiveModel, err = codexEffectiveDefaultModel(ctx, c.wire, c.cwd, models)
+			if err != nil {
+				return "", nil, nil, err
+			}
 		}
 	}
 	for _, model := range models {
-		if model.ID == modelID {
-			if err := validateConfigSelection(model.ConfigOptions, selected); err != nil {
-				return "", err
-			}
-			return selected["reasoning_effort"], nil
+		if model.ID != effectiveModel {
+			continue
 		}
+		options := selected
+		var dropped []string
+		if tolerate {
+			options, dropped = compatibleModelOptions(model.ConfigOptions, selected, "reasoning_effort")
+		}
+		if err := validateConfigSelection(model.ConfigOptions, options); err != nil {
+			return "", nil, nil, err
+		}
+		defaults := configCurrentValues(model.ConfigOptions)
+		for _, id := range dropped {
+			if value := defaults[id]; value != "" {
+				options[id] = value
+			}
+		}
+		return effectiveModel, options, dropped, nil
 	}
-	return "", errors.New("selected model configuration cannot be verified")
+	if len(models) == 0 {
+		return "", nil, nil, errors.New("Codex did not advertise model choices")
+	}
+	return "", nil, nil, unavailableModel("selected model is not present in the native model catalog")
 }
 
-func requireCodexModel(ctx context.Context, wire *Wire, modelID string) error {
-	if modelID == "" {
-		return nil
-	}
-	if err := validateModelID(modelID); err != nil {
-		return err
-	}
-	models, err := readCodexModels(ctx, wire)
+func (c *Codex) fallbackConfig(ctx context.Context, rejected string) (NativeConfigResult, error) {
+	models, err := readCodexModels(ctx, c.wire)
 	if err != nil {
-		return errors.New("selected model cannot be verified against the native model catalog")
+		return NativeConfigResult{}, err
 	}
-	for _, model := range models {
-		if model.ID == modelID {
-			return nil
+	model, ok := firstAvailableNativeModel(models, rejected)
+	if !ok {
+		return NativeConfigResult{}, unavailableModel("Codex advertised no alternative model")
+	}
+	return confirmedNativeConfig(model.ID, configCurrentValues(model.ConfigOptions)), nil
+}
+
+func (c *Codex) defaultConfig(ctx context.Context, reportedModel string) (NativeConfigResult, error) {
+	models, err := readCodexModels(ctx, c.wire)
+	if err != nil {
+		return NativeConfigResult{}, err
+	}
+	if reportedModel == "" {
+		reportedModel, err = codexEffectiveDefaultModel(ctx, c.wire, c.cwd, models)
+		if err != nil {
+			return NativeConfigResult{}, err
 		}
 	}
-	return errors.New("selected model is not present in the native model catalog")
+	for _, model := range models {
+		if model.ID == reportedModel {
+			return confirmedNativeConfig(model.ID, configCurrentValues(model.ConfigOptions)), nil
+		}
+	}
+	return NativeConfigResult{}, errors.New("Codex did not confirm its native default model")
 }
 
 func readCodexSkills(ctx context.Context, wire *Wire, cwd string) ([]InputToken, map[string]map[string]any, error) {

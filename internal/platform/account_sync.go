@@ -26,6 +26,7 @@ type AccountSync struct {
 	resolve                 func(HarnessConfig) (accountSyncPaths, error)
 	getenv                  func(string) string
 	keyring                 accountKeyring
+	inspectCodexQuota       func(context.Context, HarnessConfig, string) (InspectionResult, error)
 	inspectCodex            func(context.Context, HarnessConfig, string) (InspectionResult, error)
 	inspectAntigravity      func(context.Context, HarnessConfig, accountSyncPaths, string, string) (antigravityQuotaResult, error)
 	antigravityQuotaBaseURL string
@@ -39,6 +40,9 @@ func NewAccountSync(statePath string) (*AccountSync, error) {
 	}
 	s := &AccountSync{dir: statePath + ".account-sync", getenv: os.Getenv, keyring: defaultAccountKeyring(), inspectCodex: inspectCodexAccount, now: time.Now}
 	s.inspectAntigravity = s.inspectAntigravityQuota
+	s.inspectCodexQuota = func(ctx context.Context, p HarnessConfig, cwd string) (InspectionResult, error) {
+		return inspectCodexAccountMode(ctx, p, cwd, true)
+	}
 	if err := syncCheckPath(s.dir); err != nil {
 		return nil, err
 	}
@@ -413,7 +417,14 @@ func (s *AccountSync) mutate(ctx context.Context, profile HarnessConfig, action,
 			return result, errors.Join(err, s.restoreAccountBackup(backup))
 		}
 	}
-	state, err := s.inspect(ctx, profile, cwd)
+	state, err := s.inspectAccount(ctx, profile, cwd, action != "push")
+	if err == nil && payload != nil {
+		var expected string
+		expected, err = payload.PayloadHash()
+		if err == nil && state.LocalPayloadHash != expected {
+			err = errors.New("Applied account credentials did not match the requested payload hash.")
+		}
+	}
 	if err != nil {
 		return result, errors.Join(err, s.restoreAccountBackup(backup))
 	}

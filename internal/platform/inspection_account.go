@@ -37,6 +37,10 @@ func unavailableNativeAccount() *NativeAccount {
 }
 
 func inspectCodexAccount(ctx context.Context, profile HarnessConfig, cwd string) (result InspectionResult, err error) {
+	return inspectCodexAccountMode(ctx, profile, cwd, false)
+}
+
+func inspectCodexAccountMode(ctx context.Context, profile HarnessConfig, cwd string, background bool) (result InspectionResult, err error) {
 	result = emptyInspection("account")
 	result.Capabilities.Account = true
 	result.Account = unavailableNativeAccount()
@@ -71,6 +75,12 @@ func inspectCodexAccount(ctx context.Context, profile HarnessConfig, cwd string)
 		return result, nil
 	}
 	response, readErr = wire.Call(ctx, "account/rateLimits/read", map[string]any{})
+	if background && readErr != nil && !unsupportedRPC(readErr) {
+		code, _ := nativeRejection(readErr)
+		if code == "service_unavailable" || code == "server_error" || code == "timeout" || errors.Is(readErr, context.DeadlineExceeded) {
+			return result, errQuotaTransient
+		}
+	}
 	if readErr == nil {
 		account.Quotas, readErr = codexPublicQuotas(response)
 	}

@@ -275,6 +275,10 @@ func (s *AccountSync) Inspect(ctx context.Context, profile HarnessConfig, cwd st
 }
 
 func (s *AccountSync) inspect(ctx context.Context, profile HarnessConfig, cwd string) (MachineAccountState, error) {
+	return s.inspectAccount(ctx, profile, cwd, true)
+}
+
+func (s *AccountSync) inspectAccount(ctx context.Context, profile HarnessConfig, cwd string, remoteQuota bool) (MachineAccountState, error) {
 	vendor := accountVendor(profile)
 	state := MachineAccountState{Vendor: vendor, Status: "signed_out", AuthKind: "metadata_only", StorageMode: "none", PathLabel: accountPathLabel(vendor), QuotaStatus: "not_applicable", Quotas: []NativeAccountQuota{}, Capabilities: accountCapabilities(vendor), CheckedAt: s.now().UTC().Format(time.RFC3339Nano)}
 	if vendor == "" {
@@ -322,7 +326,7 @@ func (s *AccountSync) inspect(ctx context.Context, profile HarnessConfig, cwd st
 				state.StorageMode, state.Capabilities.PullBlockedReason = "keyring", codexKeyringGuidance
 			}
 		}
-		if s.inspectCodex != nil && cwd != "" {
+		if remoteQuota && s.inspectCodex != nil && cwd != "" {
 			if info, err := os.Stat(cwd); err == nil && info.IsDir() {
 				if executable, err := resolveExecutable(profile.Command, true); err == nil {
 					profile.Command = executable
@@ -430,7 +434,7 @@ func (s *AccountSync) inspect(ctx context.Context, profile HarnessConfig, cwd st
 				state.AuthType = "oauth"
 			}
 			state.QuotaStatus = "unavailable"
-			if s.inspectAntigravity != nil {
+			if remoteQuota && s.inspectAntigravity != nil {
 				quotaRes, qErr := s.inspectAntigravity(ctx, profile, paths, mode, payload.Token)
 				if qErr == nil {
 					if quotaRes.Plan != "" {

@@ -43,25 +43,32 @@ type acpPermission struct {
 type acpPermissionOption struct{ nativeOptionID, kind string }
 
 type ACP struct {
-	autoApprove    bool
-	profile        HarnessConfig
-	cwd            string
-	emit           Emit
-	wire           *Wire
-	nativeID       string
-	mu             sync.Mutex
-	permissions    map[string]acpPermission
-	closing        atomic.Bool
-	options        SessionOptions
-	models         []NativeModel
-	tokens         []InputToken
-	modelConfigID  string
-	inspectionCaps InspectionCapabilities
-	configOptions  []NativeConfigOption
-	imagePrompt    bool
-	canClose       bool
-	agentName      string
-	configErr      error
+	historicalModel string
+	modelFallbackState
+	onCatalogUpdate func()
+	defaultConfig   NativeConfigResult
+	modelDefaults   map[string]map[string]string
+	defaultSchema   []NativeConfigOption
+	autoApprove     bool
+	profile         HarnessConfig
+	cwd             string
+	emit            Emit
+	wire            *Wire
+	nativeID        string
+	mu              sync.Mutex
+	permissions     map[string]acpPermission
+	closing         atomic.Bool
+	options         SessionOptions
+	models          []NativeModel
+	tokens          []InputToken
+	modelConfigID   string
+	inspectionCaps  InspectionCapabilities
+	configRevision  uint64
+	configOptions   []NativeConfigOption
+	imagePrompt     bool
+	canClose        bool
+	agentName       string
+	configErr       error
 }
 
 func NewACP(profile HarnessConfig, cwd string, emit Emit) (Adapter, error) {
@@ -143,7 +150,18 @@ func (a *ACP) Open(ctx context.Context, resume string) (string, Capabilities, er
 		values, _ := commands.([]any)
 		a.acceptCommands(values)
 	}
-	if err := a.configureSession(ctx, a.options.ModelID, a.options.ConfigOptions); err != nil {
+	a.mu.Lock()
+	a.modelDefaults = map[string]map[string]string{}
+	if resume != "" {
+		a.historicalModel = currentCatalogModel(a.models)
+	}
+	if resume == "" {
+		a.defaultConfig = confirmedNativeConfig(currentCatalogModel(a.models), configCurrentValues(a.configOptions))
+		a.modelDefaults[a.defaultConfig.ModelID] = a.defaultConfig.ConfigOptions
+		a.defaultSchema = catalogOptionDefaults(a.configOptions, a.defaultConfig.ConfigOptions)
+	}
+	a.mu.Unlock()
+	if err := a.configureWithFallback(ctx, a.options.ModelID, a.options.ConfigOptions); err != nil {
 		_ = a.Close()
 		return "", caps, err
 	}
@@ -238,6 +256,9 @@ func (a *ACP) receive(m map[string]any) {
 			a.acceptCommands(arrayValue(u, "availableCommands"))
 		case "config_option_update":
 			a.acceptSettings(u)
+			if a.onCatalogUpdate != nil {
+				a.onCatalogUpdate()
+			}
 		case "agent_message_chunk":
 			if c := objectValue(u, "content"); stringValue(c, "type") == "text" {
 				_ = a.emit("assistant_delta", stringValue(c, "text"), nil)

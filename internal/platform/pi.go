@@ -21,18 +21,23 @@ type piPending struct {
 
 // Pi is controlled through its documented JSONL RPC mode, not a model API.
 type Pi struct {
-	profile  HarnessConfig
-	cwd      string
-	emit     Emit
-	mu       sync.Mutex
-	wire     *Wire
-	next     uint64
-	pending  map[string]piPending
-	turnDone chan error
-	runErr   error
-	closed   bool
-	failure  error
-	options  SessionOptions
+	historicalModel string
+	modelFallbackState
+	defaultConfig NativeConfigResult
+	modelDefaults map[string]map[string]string
+	defaultSchema []NativeConfigOption
+	profile       HarnessConfig
+	cwd           string
+	emit          Emit
+	mu            sync.Mutex
+	wire          *Wire
+	next          uint64
+	pending       map[string]piPending
+	turnDone      chan error
+	runErr        error
+	closed        bool
+	failure       error
+	options       SessionOptions
 }
 
 func NewPi(profile HarnessConfig, cwd string, emit Emit) (Adapter, error) {
@@ -64,6 +69,9 @@ func (p *Pi) Open(ctx context.Context, resumeID string) (string, Capabilities, e
 	p.mu.Unlock()
 	fail := func(err error) (string, Capabilities, error) { return "", Capabilities{}, errors.Join(err, p.Close()) }
 	if resumeID != "" {
+		if initial, readErr := p.call(ctx, "get_state", nil); readErr == nil {
+			p.rememberPiDefault(initial)
+		}
 		if !filepath.IsAbs(resumeID) {
 			return fail(errors.New("Pi native resume requires an absolute sessionFile path, not a session UUID"))
 		}
@@ -90,7 +98,20 @@ func (p *Pi) Open(ctx context.Context, resumeID string) (string, Capabilities, e
 	if boolValue(state, "isStreaming") || boolValue(state, "isCompacting") {
 		return fail(errors.New("Pi native session is busy after opening"))
 	}
-	if err := p.configureSession(ctx, p.options.ModelID, p.options.ConfigOptions); err != nil {
+	if resumeID == "" {
+		p.rememberPiDefault(state)
+	} else {
+		model := objectValue(state, "model")
+		if provider, id := stringValue(model, "provider"), stringValue(model, "id"); provider != "" && id != "" {
+			p.historicalModel = provider + "/" + id
+		}
+	}
+	if resumeID == "" && p.options.ModelID != "" && p.defaultConfig.ModelID != "" && p.options.ModelID != p.defaultConfig.ModelID {
+		if options, observed, err := p.nativeConfig(ctx); err == nil && observed == p.defaultConfig.ModelID {
+			p.defaultSchema = catalogOptionDefaults(options, p.defaultConfig.ConfigOptions)
+		}
+	}
+	if err := p.configureWithFallback(ctx, p.options.ModelID, p.options.ConfigOptions); err != nil {
 		return fail(err)
 	}
 	id := stringValue(state, "sessionFile")
@@ -150,7 +171,9 @@ func (p *Pi) call(ctx context.Context, command string, fields map[string]any) (m
 	for key, value := range fields {
 		request[key] = value
 	}
-	if err := w.Send(request); err != nil {
+	submitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := w.sendContext(submitCtx, request); err != nil {
 		return nil, err
 	}
 	select {
@@ -245,7 +268,7 @@ func (p *Pi) Interrupt(ctx context.Context) error {
 	active := p.turnDone != nil
 	p.mu.Unlock()
 	if !active {
-		return errors.New("Pi has no active run to abort")
+		return errNoActiveNativeTurn
 	}
 	_, err := p.call(ctx, "abort", nil)
 	return err
@@ -325,7 +348,8 @@ func (p *Pi) onMessage(message map[string]any) {
 		if ch != nil {
 			response := piResponse{data: objectValue(message, "data")}
 			if !success {
-				response.err = fmt.Errorf("Pi %s: %s", cmd, stringValue(message, "error"))
+				detail := stringValue(message, "error")
+				response.err = classifiedNativeError(message, detail, fmt.Errorf("Pi %s: %s", cmd, detail))
 			}
 			select {
 			case ch <- response:
@@ -368,14 +392,7 @@ func (p *Pi) onMessage(message map[string]any) {
 		final := objectValue(message, "message")
 		if stringValue(final, "role") == "assistant" {
 			if stringValue(final, "stopReason") == "error" || stringValue(final, "errorMessage") != "" {
-				detail := stringValue(final, "errorMessage")
-				if detail == "" {
-					detail = "provider failed"
-				}
-				p.mu.Lock()
-				p.runErr = fmt.Errorf("Pi: %s", detail)
-				p.mu.Unlock()
-				_ = p.publish("error", detail, nil)
+				p.recordTurnError(final)
 			} else {
 				p.mu.Lock()
 				p.runErr = nil
@@ -451,9 +468,16 @@ func (p *Pi) recordTurnError(message map[string]any) {
 		detail = "provider failed"
 	}
 	if detail != "" {
+		cause := fmt.Errorf("Pi: %s", detail)
+		err := classifiedNativeError(message, detail, cause)
+		if modelUnavailable(err) && (piText(message["content"]) != "" || len(arrayValue(message, "content")) > 0) {
+			err = cause
+		}
 		p.mu.Lock()
-		p.runErr = fmt.Errorf("Pi: %s", detail)
+		p.runErr = err
 		p.mu.Unlock()
-		_ = p.publish("error", detail, nil)
+		if !modelUnavailable(err) {
+			_ = p.publish("error", detail, nil)
+		}
 	}
 }

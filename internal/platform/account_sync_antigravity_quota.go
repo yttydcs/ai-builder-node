@@ -21,6 +21,12 @@ const (
 	antigravityQuotaMaxRespBytes   = 2 << 20
 )
 
+var errQuotaTransient = errors.New("remote quota service is temporarily unavailable")
+
+func transientQuotaStatus(status int) bool {
+	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
+}
+
 type antigravityQuotaResult struct {
 	Plan     string
 	Quotas   []NativeAccountQuota
@@ -110,7 +116,7 @@ func (s *AccountSync) postAntigravityAPI(ctx context.Context, url, accessToken s
 	req.Header.Set("User-Agent", antigravityQuotaUserAgent)
 	resp, err := s.antigravityHTTPClient().Do(req)
 	if err != nil {
-		return 0, nil, errors.New("Antigravity quota service is unreachable")
+		return 0, nil, errQuotaTransient
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, antigravityQuotaMaxRespBytes+1))
@@ -526,6 +532,10 @@ func aggregateAntigravityQuotas(buckets []antigravityRawBucket, now time.Time) [
 }
 
 func (s *AccountSync) inspectAntigravityQuota(ctx context.Context, profile HarnessConfig, paths accountSyncPaths, mode string, tokenJSON string) (antigravityQuotaResult, error) {
+	return s.queryAntigravityQuota(ctx, profile, paths, mode, tokenJSON, true)
+}
+
+func (s *AccountSync) queryAntigravityQuota(ctx context.Context, profile HarnessConfig, paths accountSyncPaths, mode, tokenJSON string, allowCLIRefresh bool) (antigravityQuotaResult, error) {
 	baseURL := s.antigravityQuotaEndpoint()
 	if baseURL == "" {
 		return antigravityQuotaResult{}, nil
@@ -534,7 +544,7 @@ func (s *AccountSync) inspectAntigravityQuota(ctx context.Context, profile Harne
 	refreshed := false
 	isRealEndpoint := s.antigravityQuotaBaseURL == ""
 	tryRefresh := func() bool {
-		if refreshed || !isRealEndpoint || refreshToken == "" || os.Getenv("AI_BUILDER_DISABLE_OS_KEYRING") == "1" {
+		if !allowCLIRefresh || refreshed || !isRealEndpoint || refreshToken == "" || os.Getenv("AI_BUILDER_DISABLE_OS_KEYRING") == "1" {
 			return false
 		}
 		refreshed = true
@@ -582,6 +592,9 @@ func (s *AccountSync) inspectAntigravityQuota(ctx context.Context, profile Harne
 		}
 	}
 	if status != http.StatusOK {
+		if transientQuotaStatus(status) {
+			return antigravityQuotaResult{}, errQuotaTransient
+		}
 		return antigravityQuotaResult{}, errors.New("Antigravity 额度接口鉴权或请求失败，请确认本机 agy 登录有效。")
 	}
 	plan, project := parseAntigravityLoadCodeAssist(raw)
@@ -592,20 +605,33 @@ func (s *AccountSync) inspectAntigravityQuota(ctx context.Context, profile Harne
 	}
 	now := s.now().UTC()
 	var quotas []NativeAccountQuota
+	var transient bool
+	observeFailure := func(status int, err error) {
+		transient = transient || transientQuotaStatus(status) || errors.Is(err, errQuotaTransient)
+	}
 	if sStatus, sRaw, sErr := s.postAntigravityAPI(ctx, baseURL+"/v1internal:retrieveUserQuotaSummary", accessToken, quotaBody); sErr == nil && sStatus == http.StatusOK {
 		quotas = parseAntigravityRetrieveUserQuotaSummary(sRaw, now)
+	} else {
+		observeFailure(sStatus, sErr)
 	}
 	if len(quotas) == 0 {
 		var buckets []antigravityRawBucket
 		if qStatus, qRaw, qErr := s.postAntigravityAPI(ctx, baseURL+"/v1internal:retrieveUserQuota", accessToken, quotaBody); qErr == nil && qStatus == http.StatusOK {
 			buckets = parseAntigravityRetrieveUserQuota(qRaw)
+		} else {
+			observeFailure(qStatus, qErr)
 		}
 		if len(buckets) == 0 {
 			if mStatus, mRaw, mErr := s.postAntigravityAPI(ctx, baseURL+"/v1internal:fetchAvailableModels", accessToken, quotaBody); mErr == nil && mStatus == http.StatusOK {
 				buckets = parseAntigravityFetchAvailableModels(mRaw)
+			} else {
+				observeFailure(mStatus, mErr)
 			}
 		}
 		quotas = aggregateAntigravityQuotas(buckets, now)
+	}
+	if len(quotas) == 0 && transient && !allowCLIRefresh {
+		return antigravityQuotaResult{}, errQuotaTransient
 	}
 	return antigravityQuotaResult{
 		Plan:   plan,
