@@ -50,6 +50,10 @@ func StartWire(profile HarnessConfig, cwd string, onMessage func(map[string]any)
 	for key, value := range profile.runtimeEnv {
 		managedEnv[key] = value
 	}
+	if accountVendor(profile) == "antigravity" && headlessAntigravityForceFileStorage() &&
+		managedEnv["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "" {
+		managedEnv["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+	}
 	cmd, err := newHarnessCommand(profile.Command, profile.Args)
 	if err != nil {
 		return nil, err
@@ -97,7 +101,7 @@ func StartWire(profile HarnessConfig, cwd string, onMessage func(map[string]any)
 	}
 	w := &Wire{cmd: cmd, in: in, pending: map[string]chan wireResponse{}, done: make(chan struct{})}
 	for key, value := range managedEnv {
-		if value != "" && key != "AGY_ADC_AUTH" && key != "PATH" && (!strings.HasPrefix(key, "AIB_") || key == "AIB_SESSION_TOKEN") {
+		if value != "" && key != "AGY_ADC_AUTH" && key != "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && key != "PATH" && (!strings.HasPrefix(key, "AIB_") || key == "AIB_SESSION_TOKEN") {
 			w.secrets = append(w.secrets, value)
 		}
 	}

@@ -32,7 +32,7 @@ func classifyAccountFailure(err error, lastErrorEvent string, turnHadProgress bo
 		phrases []string
 	}{
 		{"quota_exhausted", []string{"usage_limit_reached", "hit your usage limit", "usage limit", "insufficient_quota", "rate_limit_exceeded", "resource_exhausted", "quota exceeded", "quota_exceeded", "too many requests", "http 429", "status 429", "429 too many", "credit balance is too low", "billing_hard_limit", "plan limit", "monthly limit", "weekly limit", "daily limit"}},
-		{"auth_required", []string{"unauthenticated", "unauthorized", "http 401", "status 401", "invalid_api_key", "incorrect api key", "authentication_error", "invalid_grant", "token has been expired or revoked", "login required", "not logged in", "please log in", "missing credentials", "no api key found", "re-authenticate"}},
+		{"auth_required", []string{"unauthenticated", "unauthorized", "http 401", "status 401", "invalid_api_key", "incorrect api key", "authentication_error", "authentication required", "invalid_grant", "token has been expired or revoked", "login required", "not logged in", "please log in", "missing credentials", "no api key found", "re-authenticate"}},
 	}
 	for _, rule := range rules {
 		for _, phrase := range rule.phrases {

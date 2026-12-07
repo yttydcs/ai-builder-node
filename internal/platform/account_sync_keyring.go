@@ -3,12 +3,14 @@ package platform
 import (
 	"encoding/json"
 	"os"
+	"runtime"
 	"strings"
 )
 
 const (
-	antigravityKeyringService = "gemini"
-	antigravityKeyringUser    = "antigravity"
+	antigravityKeyringService    = "gemini"
+	antigravityKeyringUser       = "antigravity"
+	defaultAntigravityAuthMethod = "consumer"
 )
 
 type disabledAccountKeyring struct{}
@@ -17,6 +19,12 @@ func (disabledAccountKeyring) Available() bool                  { return false }
 func (disabledAccountKeyring) Get(string, string) (string, bool, error) { return "", false, nil }
 func (disabledAccountKeyring) Set(string, string, string) error { return nil }
 func (disabledAccountKeyring) Delete(string, string) error      { return nil }
+
+func headlessAntigravityForceFileStorage() bool {
+	return runtime.GOOS != "windows" && runtime.GOOS != "darwin" &&
+		os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" &&
+		os.Getenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") == ""
+}
 
 func defaultAccountKeyring() accountKeyring {
 	if os.Getenv("AI_BUILDER_DISABLE_OS_KEYRING") == "1" {
@@ -93,12 +101,22 @@ func normalizeAntigravityOAuthToken(raw string) string {
 					if email != "" {
 						normalized["id_token_email"] = email
 					}
-					if method := accountString(obj, "auth_method"); method != "" {
+					if method := strings.TrimSpace(accountString(obj, "auth_method")); method != "" {
 						normalized["auth_method"] = method
+					} else {
+						normalized["auth_method"] = defaultAntigravityAuthMethod
 					}
 					if encoded, err := json.Marshal(normalized); err == nil {
 						return string(encoded)
 					}
+				}
+			} else if tok, err := accountJSONObject(obj["token"]); err == nil && strings.TrimSpace(accountString(tok, "refresh_token")) != "" && strings.TrimSpace(accountString(obj, "auth_method")) == "" {
+				obj["auth_method"] = json.RawMessage(`"` + defaultAntigravityAuthMethod + `"`)
+				if encoded, err := json.Marshal(obj); err == nil {
+					if canonical, err := normalizedAccountJSON(encoded); err == nil {
+						return string(canonical)
+					}
+					return string(encoded)
 				}
 			}
 			if canonical, err := normalizedAccountJSON(json.RawMessage(trimmed)); err == nil {
@@ -108,6 +126,7 @@ func normalizeAntigravityOAuthToken(raw string) string {
 	}
 	if strings.HasPrefix(trimmed, "1//") && !strings.ContainsAny(trimmed, "\r\n\x00 \t") {
 		normalized := map[string]any{
+			"auth_method": defaultAntigravityAuthMethod,
 			"token": map[string]any{
 				"refresh_token": trimmed,
 				"token_type":    "Bearer",

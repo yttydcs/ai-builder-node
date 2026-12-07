@@ -47,6 +47,7 @@ COPY --from=builder /out/ai-builder-node /usr/local/bin/ai-builder-node
 RUN ln -sf /usr/local/bin/ai-builder-node /usr/local/bin/aib
 COPY --chmod=0755 scripts/worker-entrypoint.sh /usr/local/bin/ai-builder-worker-entrypoint.sh
 ENV HOME=/home/aibworker
+ENV AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
 USER 10001:10001
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/ai-builder-worker-entrypoint.sh"]

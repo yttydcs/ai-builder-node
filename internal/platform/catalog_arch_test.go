@@ -177,12 +177,43 @@ func TestCatalogArchitectureClassification(t *testing.T) {
 		code string
 	}{
 		{context.DeadlineExceeded, "timeout"}, {errors.New("RPC status 401"), "auth_required"},
+		{errors.New(`ACP session/new failed: Harness RPC error: {"code":-32000,"message":"Authentication required"}`), "auth_required"},
 		{errors.New("Method not found"), "unsupported"}, {unavailableModel("model omitted"), "model_unavailable"},
 		{errors.New("quota exceeded: model_unavailable"), "startup_failed"}, {errors.New("malformed response"), "startup_failed"},
 	} {
 		if got := catalogFailure(InspectionResult{}, false, "", "", tc.err); got.Catalog.ErrorCode != tc.code || got.Catalog.Activity != "failed" {
 			t.Fatal(tc.err, got.Catalog)
 		}
+	}
+}
+
+func TestAntigravityOAuthNormalizationDefaultsConsumerAuthMethod(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		wantAuth string
+	}{
+		{"cockpit_short", `{"email":"alice@example.test","refresh_token":"1//short-refresh"}`, "consumer"},
+		{"full_missing_method", `{"id_token_email":"alice@example.test","token":{"refresh_token":"1//full-refresh","token_type":"Bearer"}}`, "consumer"},
+		{"bare_refresh", "1//bare-refresh", "consumer"},
+		{"explicit_method_preserved", `{"auth_method":"oauth-business","id_token_email":"alice@example.test","token":{"refresh_token":"1//biz-refresh","token_type":"Bearer"}}`, "oauth-business"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			normalized := normalizeAntigravityOAuthToken(tc.input)
+			_, method, _ := antigravityTokenMeta(normalized)
+			if method != tc.wantAuth {
+				t.Fatalf("got auth_method=%q want %q in %s", method, tc.wantAuth, normalized)
+			}
+			_, refresh, _ := antigravityTokenFields(normalized)
+			if refresh == "" {
+				t.Fatalf("missing refresh_token in %s", normalized)
+			}
+		})
+	}
+	r := catalogRuntime(t, nativeCatalogProfile(t, "acp", "acp"))
+	if !boolValue(r.machinePayload(), "catalogProbe") {
+		t.Fatal("machinePayload did not advertise catalogProbe capability")
 	}
 }
 
