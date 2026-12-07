@@ -25,9 +25,9 @@ Usage:
   aib memory index [--project ID | --library ID | --global]
   aib memory tree [--project ID | --library ID | --global] [--root ID] [--depth N] [--tag TAG] [--headings]
   aib memory search --query TEXT [--project ID | --library ID | --global] [--subtree ID] [--expand-links 0|1]
-  aib memory read ID [--section TEXT]
+  aib memory read ID [--section TEXT] [--with-sources]
   aib memory save --title TEXT --summary TEXT --content-file PATH [--id ID --expected-version N] [--project ID | --library ID | --global]
-      [--parent ID | --clear-parent] [--aliases a,b,c] [--order N]
+      [--parent ID | --clear-parent] [--aliases a,b,c] [--order N] [--source kind:path[|label]]... [--sources-file PATH] [--clear-sources]
   aib memory archive ID --expected-version N [--permanent]
   aib session read ID [--view turns|result|events] [--from N --to M] [--full]
   aib session send ID --message TEXT
@@ -296,11 +296,12 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 	f.SetOutput(out)
 	format := f.String("format", "compact", "compact or json output")
 	var library, project, scope, query, title, summary, contentFile, id, message, tags, endpoint, email, view string
-	var root, subtree, section, parent, aliases, tag string
+	var root, subtree, section, parent, aliases, tag, sourcesFile string
+	var sourceSpecs aibStringList
 	var from, to, version int
 	var depth, expandLinks, order int
 	var full, global, passwordStdin, tokenStdin bool
-	var headings, clearParent, permanent bool
+	var headings, clearParent, permanent, withSources, clearSources bool
 	from, to = -1, -1
 	if domain == "memory" {
 		f.StringVar(&project, "project", os.Getenv("AIB_PROJECT_ID"), "project ID (defaults to AIB_PROJECT_ID)")
@@ -325,6 +326,7 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 			}
 			if action == "read" {
 				f.StringVar(&section, "section", "", "read a Markdown section by heading text or slug")
+				f.BoolVar(&withSources, "with-sources", false, "include hidden provenance sources (code/doc/url/session/table)")
 			} else {
 				f.IntVar(&version, "expected-version", 0, "latest memory version (required)")
 				f.BoolVar(&permanent, "permanent", false, "permanently delete the item and its history")
@@ -340,6 +342,9 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 			f.BoolVar(&clearParent, "clear-parent", false, "move the item to the root")
 			f.StringVar(&aliases, "aliases", "", "comma-separated aliases (empty to clear)")
 			f.IntVar(&order, "order", 0, "sibling sort order")
+			f.Var(&sourceSpecs, "source", "repeatable hidden provenance source (kind:path or kind:path|label)")
+			f.StringVar(&sourcesFile, "sources-file", "", "JSON file containing an array of {kind,path,label} provenance sources")
+			f.BoolVar(&clearSources, "clear-sources", false, "clear all hidden provenance sources on update")
 		default:
 			return errors.New("unknown memory subcommand; run aib --help")
 		}
@@ -488,8 +493,15 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 				return errors.New("memory read requires a valid ID")
 			}
 			path = "/memory/items/" + url.PathEscape(id)
+			params := url.Values{}
 			if section != "" {
-				path += "?" + (url.Values{"section": {section}}).Encode()
+				params.Set("section", section)
+			}
+			if withSources {
+				params.Set("includeSources", "true")
+			}
+			if len(params) > 0 {
+				path += "?" + params.Encode()
 			}
 		case "archive":
 			if !aibMemoryID(id) || version < 1 {
@@ -556,6 +568,18 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 			if explicit["order"] {
 				data["sortOrder"] = order
 			}
+			if clearSources && (len(sourceSpecs) > 0 || sourcesFile != "") {
+				return errors.New("--clear-sources cannot be combined with --source or --sources-file")
+			}
+			if clearSources {
+				data["sources"] = []aibMemorySource{}
+			} else if len(sourceSpecs) > 0 || sourcesFile != "" {
+				sources, err := parseAIBMemorySources(sourceSpecs, sourcesFile)
+				if err != nil {
+					return err
+				}
+				data["sources"] = sources
+			}
 			body = data
 		}
 	} else if domain == "session" {
@@ -601,6 +625,61 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 
 func aibMemoryID(id string) bool {
 	return strings.HasPrefix(id, "mem_") && len(id) > len("mem_") && safeID.MatchString(id)
+}
+
+type aibStringList []string
+
+func (l *aibStringList) String() string { return strings.Join(*l, ",") }
+func (l *aibStringList) Set(value string) error {
+	*l = append(*l, value)
+	return nil
+}
+
+type aibMemorySource struct {
+	Kind  string `json:"kind"`
+	Path  string `json:"path"`
+	Label string `json:"label,omitempty"`
+}
+
+func parseAIBMemorySources(specs []string, filePath string) ([]aibMemorySource, error) {
+	out := make([]aibMemorySource, 0, len(specs))
+	if filePath != "" {
+		raw, err := os.ReadFile(filePath)
+		if err != nil {
+			return nil, err
+		}
+		var fromFile []aibMemorySource
+		if err := json.Unmarshal(raw, &fromFile); err != nil {
+			return nil, fmt.Errorf("invalid --sources-file JSON: %w", err)
+		}
+		out = append(out, fromFile...)
+	}
+	for _, raw := range specs {
+		text := strings.TrimSpace(raw)
+		if text == "" {
+			return nil, errors.New("--source value cannot be empty")
+		}
+		label := ""
+		if idx := strings.LastIndex(text, "|"); idx != -1 {
+			label = strings.TrimSpace(text[idx+1:])
+			text = strings.TrimSpace(text[:idx])
+		}
+		kind := "other"
+		path := text
+		if idx := strings.Index(text, ":"); idx > 0 {
+			candidate := strings.ToLower(strings.TrimSpace(text[:idx]))
+			switch candidate {
+			case "code", "doc", "url", "session", "table", "other":
+				kind = candidate
+				path = strings.TrimSpace(text[idx+1:])
+			}
+		}
+		if path == "" {
+			return nil, errors.New("--source requires a non-empty path")
+		}
+		out = append(out, aibMemorySource{Kind: kind, Path: path, Label: label})
+	}
+	return out, nil
 }
 
 func printAIBMemoryTree(out io.Writer, raw json.RawMessage, headings bool) error {
