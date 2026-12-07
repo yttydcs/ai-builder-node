@@ -33,6 +33,115 @@ type gitCredential struct {
 	Secret   string `json:"secret"`
 }
 
+type gitCredentialSet struct {
+	Default gitCredential
+	ByHost  map[string]gitCredential
+}
+
+func parseGitCredentials(payload map[string]any) (gitCredentialSet, error) {
+	var set gitCredentialSet
+	if value := payload["gitCredential"]; value != nil {
+		if err := decodeGitValue(value, &set.Default); err != nil {
+			return set, err
+		}
+	}
+	if value := payload["gitCredentials"]; value != nil {
+		var raw map[string]gitCredential
+		if err := decodeGitValue(value, &raw); err != nil {
+			return set, err
+		}
+		if len(raw) > 0 {
+			set.ByHost = make(map[string]gitCredential, len(raw))
+			for host, cred := range raw {
+				key := strings.ToLower(strings.TrimSpace(host))
+				if key != "" {
+					set.ByHost[key] = cred
+				}
+			}
+		}
+	}
+	return set, nil
+}
+
+func gitRemoteHost(remote string) (hostPort string, hostname string) {
+	remote = strings.TrimSpace(remote)
+	if remote == "" || filepath.IsAbs(remote) {
+		return "", ""
+	}
+	if strings.Contains(remote, "://") {
+		u, err := url.Parse(remote)
+		if err != nil || u.Host == "" || u.Scheme == "file" {
+			return "", ""
+		}
+		return strings.ToLower(u.Host), strings.ToLower(u.Hostname())
+	}
+	if hostPart, repoPath, ok := strings.Cut(remote, ":"); ok && repoPath != "" && strings.HasPrefix(hostPart, "git@") && !strings.ContainsAny(hostPart, "/\\") {
+		h := strings.ToLower(strings.TrimPrefix(hostPart, "git@"))
+		return h, h
+	}
+	return "", ""
+}
+
+func (s gitCredentialSet) forRemote(remote string) gitCredential {
+	if len(s.ByHost) > 0 {
+		hostPort, hostname := gitRemoteHost(remote)
+		if hostPort != "" {
+			if cred, ok := s.ByHost[hostPort]; ok && cred.Secret != "" {
+				return cred
+			}
+		}
+		if hostname != "" && hostname != hostPort {
+			if cred, ok := s.ByHost[hostname]; ok && cred.Secret != "" {
+				return cred
+			}
+		}
+	}
+	return s.Default
+}
+
+type gitAuthPool struct {
+	creds    gitCredentialSet
+	envs     map[gitCredential][]string
+	cleanups []func()
+}
+
+func newGitAuthPool(creds gitCredentialSet) *gitAuthPool {
+	return &gitAuthPool{
+		creds: creds,
+		envs:  map[gitCredential][]string{},
+	}
+}
+
+func (p *gitAuthPool) envFor(remote string) ([]string, error) {
+	cred := p.creds.forRemote(remote)
+	if env, ok := p.envs[cred]; ok {
+		return env, nil
+	}
+	env, cleanup, err := gitAuth(cred)
+	if err != nil {
+		return nil, err
+	}
+	p.envs[cred] = env
+	p.cleanups = append(p.cleanups, cleanup)
+	return env, nil
+}
+
+func (p *gitAuthPool) close() {
+	for _, fn := range p.cleanups {
+		fn()
+	}
+	p.cleanups = nil
+	p.envs = nil
+}
+
+func managedSyncTimeout(subrepos int) time.Duration {
+	d := 2*time.Minute + time.Duration(subrepos)*30*time.Second
+	if d > 15*time.Minute {
+		return 15 * time.Minute
+	}
+	return d
+}
+
 func decodeGitValue(value any, target any) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -296,20 +405,19 @@ func (r *Runtime) ensureManagedPrimary(c Command) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var credential gitCredential
-	if value := c.Payload["gitCredential"]; value != nil {
-		if err := decodeGitValue(value, &credential); err != nil {
-			return "", err
-		}
-	}
-	env, cleanup, err := gitAuth(credential)
+	creds, err := parseGitCredentials(c.Payload)
 	if err != nil {
 		return "", err
 	}
-	defer cleanup()
-	ctx, cancel := context.WithTimeout(r.ctx, 2*time.Minute)
+	authPool := newGitAuthPool(creds)
+	defer authPool.close()
+	ctx, cancel := context.WithTimeout(r.ctx, managedSyncTimeout(len(manifest.Subrepos)))
 	defer cancel()
 	if manifest.PrimaryRemoteURL != "" {
+		env, err := authPool.envFor(manifest.PrimaryRemoteURL)
+		if err != nil {
+			return "", err
+		}
 		if err := r.cloneRepositoryIfMissing(ctx, base, manifest.PrimaryRemoteURL, manifest.DefaultBranch, env); err != nil {
 			return "", err
 		}
@@ -319,6 +427,10 @@ func (r *Runtime) ensureManagedPrimary(c Command) (string, error) {
 			if err := r.excludeGitPath(ctx, base, repo.RelPath+"/"); err != nil {
 				return "", err
 			}
+		}
+		env, err := authPool.envFor(repo.RemoteURL)
+		if err != nil {
+			return "", err
 		}
 		if err := r.cloneRepositoryIfMissing(ctx, filepath.Join(base, filepath.FromSlash(repo.RelPath)), repo.RemoteURL, repo.DefaultBranch, env); err != nil {
 			return "", err
@@ -383,18 +495,13 @@ func (r *Runtime) syncManaged(c Command) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var credential gitCredential
-	if value := c.Payload["gitCredential"]; value != nil {
-		if err := decodeGitValue(value, &credential); err != nil {
-			return "", err
-		}
-	}
-	env, cleanup, err := gitAuth(credential)
+	creds, err := parseGitCredentials(c.Payload)
 	if err != nil {
 		return "", err
 	}
-	defer cleanup()
-	ctx, cancel := context.WithTimeout(r.ctx, 2*time.Minute)
+	authPool := newGitAuthPool(creds)
+	defer authPool.close()
+	ctx, cancel := context.WithTimeout(r.ctx, managedSyncTimeout(len(manifest.Subrepos)))
 	defer cancel()
 	dir, err := r.gitDirectory(stringValue(c.Payload, "cwd"))
 	if err != nil {
@@ -402,6 +509,10 @@ func (r *Runtime) syncManaged(c Command) (string, error) {
 	}
 	base := filepath.Join(dir, "base")
 	if manifest.PrimaryRemoteURL != "" {
+		env, err := authPool.envFor(manifest.PrimaryRemoteURL)
+		if err != nil {
+			return "", err
+		}
 		if err := r.syncRepository(ctx, base, manifest.PrimaryRemoteURL, manifest.DefaultBranch, env); err != nil {
 			return "", err
 		}
@@ -415,6 +526,10 @@ func (r *Runtime) syncManaged(c Command) (string, error) {
 			if err := r.excludeGitPath(ctx, base, repo.RelPath+"/"); err != nil {
 				return "", err
 			}
+		}
+		env, err := authPool.envFor(repo.RemoteURL)
+		if err != nil {
+			return "", err
 		}
 		if err := r.syncRepository(ctx, filepath.Join(base, filepath.FromSlash(repo.RelPath)), repo.RemoteURL, repo.DefaultBranch, env); err != nil {
 			return "", err

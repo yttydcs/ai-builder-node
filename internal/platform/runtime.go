@@ -716,7 +716,7 @@ func payloadKeys(p map[string]any, allowed ...string) error {
 	return nil
 }
 func (r *Runtime) open(c Command) error {
-	if err := payloadKeys(c.Payload, "harnessId", "cwd", "title", "resumeSessionId", "suppressReplay", "projectId", "scopeCwd", "modelId", "configOptions", "runtimeEndpoint", "sessionToken", "worktree", "locationMode", "repoManifest", "gitCredential", "uncommittedPatch", "autoApprove", "resetAutoApprove", "persistArchive", "restoreArchive", "archiveWorktreeSource"); err != nil {
+	if err := payloadKeys(c.Payload, "harnessId", "cwd", "title", "resumeSessionId", "suppressReplay", "projectId", "scopeCwd", "modelId", "configOptions", "runtimeEndpoint", "sessionToken", "worktree", "locationMode", "repoManifest", "gitCredential", "gitCredentials", "uncommittedPatch", "autoApprove", "resetAutoApprove", "persistArchive", "restoreArchive", "archiveWorktreeSource"); err != nil {
 		return err
 	}
 	if value, ok := c.Payload["autoApprove"]; ok {

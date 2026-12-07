@@ -100,11 +100,14 @@ func (r *Runtime) managedScriptRepo(ctx context.Context, in scriptLaunch, branch
 	}
 	r.gitMu.Lock()
 	defer r.gitMu.Unlock()
-	env, clearAuth, err := gitAuth(in.GitCredential)
-	if err != nil {
-		return "", "", nil, err
+	normalizedByHost := map[string]gitCredential{}
+	for host, cred := range in.GitCredentials {
+		if k := strings.ToLower(strings.TrimSpace(host)); k != "" {
+			normalizedByHost[k] = cred
+		}
 	}
-	defer clearAuth()
+	authPool := newGitAuthPool(gitCredentialSet{Default: in.GitCredential, ByHost: normalizedByHost})
+	defer authPool.close()
 	root, err := r.gitDirectory(in.Cwd)
 	if err != nil {
 		return "", "", nil, err
@@ -150,6 +153,10 @@ func (r *Runtime) managedScriptRepo(ctx context.Context, in scriptLaunch, branch
 		source := filepath.Join(root, "base", filepath.FromSlash(repo.RelPath))
 		dest := filepath.Join(target, filepath.FromSlash(repo.RelPath))
 		if _, err = r.gitDirectory(filepath.Dir(dest)); err != nil {
+			return "", "", nil, err
+		}
+		env, err := authPool.envFor(repo.RemoteURL)
+		if err != nil {
 			return "", "", nil, err
 		}
 		if err = r.cloneRepositoryIfMissing(ctx, source, repo.RemoteURL, repo.DefaultBranch, env); err != nil {

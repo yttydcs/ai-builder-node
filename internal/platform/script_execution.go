@@ -35,7 +35,8 @@ type scriptLaunch struct {
 	Cwd             string            `json:"cwd"`
 	LocationMode    string            `json:"locationMode"`
 	RepoManifest    *repoManifest     `json:"repoManifest"`
-	GitCredential   gitCredential     `json:"gitCredential"`
+	GitCredential   gitCredential            `json:"gitCredential"`
+	GitCredentials  map[string]gitCredential `json:"gitCredentials"`
 	Env             map[string]string `json:"env"`
 	Secrets         []string          `json:"secrets"`
 	SessionToken    string            `json:"sessionToken"`
@@ -304,6 +305,11 @@ func (r *Runtime) executeScript(ctx context.Context, c Command, id string, p *sc
 	runCtx, stop := context.WithDeadline(ctx, deadline)
 	defer stop()
 	secrets := append(slices.Clone(launch.Secrets), launch.SessionToken, launch.GitCredential.Secret)
+	for _, cred := range launch.GitCredentials {
+		if cred.Secret != "" {
+			secrets = append(secrets, cred.Secret)
+		}
+	}
 	statusForContext := func() {
 		switch runCtx.Err() {
 		case context.DeadlineExceeded:
