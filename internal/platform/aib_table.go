@@ -33,7 +33,7 @@ func runAIBTable(ctx context.Context, action string, args []string, in io.Reader
 		}
 	}
 	switch action {
-	case "list", "schema":
+	case "list", "schema", "delete":
 	case "create":
 		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 			name, args = args[0], args[1:]
@@ -145,6 +145,8 @@ func runAIBTable(ctx context.Context, action string, args []string, in io.Reader
 		}
 	case "schema":
 		path += "/" + id
+	case "delete":
+		method, path, payload = "POST", path+"/"+id+"/delete", body
 	case "get":
 		path += "/" + id + "/rows/" + rowID
 	case "query":
@@ -320,9 +322,8 @@ func printAIBTablePage(ctx context.Context, client *aibClient, out io.Writer, id
 		page.Columns = schema.Table.Columns
 	}
 	header := []string{"row_id"}
-	escape := strings.NewReplacer("\t", "\\t", "\n", "\\n", "\r", "\\r")
 	for _, col := range page.Columns {
-		header = append(header, escape.Replace(col.Name))
+		header = append(header, aibTerminalText(col.Name))
 	}
 	if _, err := fmt.Fprintln(out, strings.Join(header, "\t")); err != nil {
 		return err
@@ -333,6 +334,7 @@ func printAIBTablePage(ctx context.Context, client *aibClient, out io.Writer, id
 		if values[0] == "" {
 			values[0] = row.RowID
 		}
+		values[0] = aibTerminalText(values[0])
 		for i, col := range page.Columns {
 			rawValue := row.Cells[col.ID]
 			value := string(rawValue)
@@ -343,12 +345,12 @@ func printAIBTablePage(ctx context.Context, client *aibClient, out io.Writer, id
 					return err
 				}
 			}
-			values[i+1] = escape.Replace(value)
+			values[i+1] = aibTerminalText(value)
 		}
 		if _, err := fmt.Fprintln(out, strings.Join(values, "\t")); err != nil {
 			return err
 		}
 	}
-	_, err := fmt.Fprintln(out, "nextCursor\t"+page.NextCursor)
+	_, err := fmt.Fprintln(out, "nextCursor\t"+aibTerminalText(page.NextCursor))
 	return err
 }

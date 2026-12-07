@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -22,9 +23,12 @@ const aibHelp = `aib — AI Builder project runtime
 Usage:
   aib status [--format compact|json]
   aib memory index [--project ID | --library ID | --global]
-  aib memory search --query TEXT [--project ID | --library ID | --global]
-  aib memory read ID
+  aib memory tree [--project ID | --library ID | --global] [--root ID] [--depth N] [--tag TAG] [--headings]
+  aib memory search --query TEXT [--project ID | --library ID | --global] [--subtree ID] [--expand-links 0|1]
+  aib memory read ID [--section TEXT]
   aib memory save --title TEXT --summary TEXT --content-file PATH [--id ID --expected-version N] [--project ID | --library ID | --global]
+      [--parent ID | --clear-parent] [--aliases a,b,c] [--order N]
+  aib memory archive ID --expected-version N [--permanent]
   aib session read ID [--view turns|result|events] [--from N --to M] [--full]
   aib session send ID --message TEXT
   aib session targets [--machine ID] [--inspect HARNESS]
@@ -45,6 +49,7 @@ Usage:
   aib file push LOCAL_PATH VOLUME_ID_OR_SLUG REMOTE_PATH [--overwrite]
   aib table list [--project ID | --personal]
   aib table create NAME [--project ID | --personal]
+  aib table delete ID [--format compact|json]
   aib table schema ID
   aib table query ID [--filter JSON] [--sort JSON] [--cursor CURSOR] [--min-revision N]
   aib table get ID ROW_ID
@@ -291,22 +296,38 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 	f.SetOutput(out)
 	format := f.String("format", "compact", "compact or json output")
 	var library, project, scope, query, title, summary, contentFile, id, message, tags, endpoint, email, view string
+	var root, subtree, section, parent, aliases, tag string
 	var from, to, version int
+	var depth, expandLinks, order int
 	var full, global, passwordStdin, tokenStdin bool
+	var headings, clearParent, permanent bool
 	from, to = -1, -1
 	if domain == "memory" {
 		f.StringVar(&project, "project", os.Getenv("AIB_PROJECT_ID"), "project ID (defaults to AIB_PROJECT_ID)")
 		f.BoolVar(&global, "global", false, "use owner's global memories")
-		if action == "index" || action == "search" || action == "save" {
+		if action == "index" || action == "tree" || action == "search" || action == "save" {
 			f.StringVar(&library, "library", "", "independent memory library ID (overrides AIB_PROJECT_ID)")
 		}
 		switch action {
 		case "index":
+		case "tree":
+			f.StringVar(&root, "root", "", "browse the subtree rooted at this memory ID")
+			f.IntVar(&depth, "depth", 6, "maximum tree levels (1..8)")
+			f.StringVar(&tag, "tag", "", "filter by tag")
+			f.BoolVar(&headings, "headings", false, "include Markdown headings")
 		case "search":
 			f.StringVar(&query, "query", "", "search keywords")
-		case "read":
+			f.StringVar(&subtree, "subtree", "", "search within this memory subtree")
+			f.IntVar(&expandLinks, "expand-links", 0, "include one hop of linked items (0 or 1)")
+		case "read", "archive":
 			if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 				id, args = args[0], args[1:]
+			}
+			if action == "read" {
+				f.StringVar(&section, "section", "", "read a Markdown section by heading text or slug")
+			} else {
+				f.IntVar(&version, "expected-version", 0, "latest memory version (required)")
+				f.BoolVar(&permanent, "permanent", false, "permanently delete the item and its history")
 			}
 		case "save":
 			f.StringVar(&id, "id", "", "existing memory ID to update")
@@ -315,6 +336,10 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 			f.StringVar(&summary, "summary", "", "when this memory should be read")
 			f.StringVar(&contentFile, "content-file", "", "UTF-8 Markdown file, or - for stdin")
 			f.StringVar(&tags, "tags", "", "comma-separated tags")
+			f.StringVar(&parent, "parent", "", "parent memory ID in the same scope")
+			f.BoolVar(&clearParent, "clear-parent", false, "move the item to the root")
+			f.StringVar(&aliases, "aliases", "", "comma-separated aliases (empty to clear)")
+			f.IntVar(&order, "order", 0, "sibling sort order")
 		default:
 			return errors.New("unknown memory subcommand; run aib --help")
 		}
@@ -383,20 +408,19 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 	}
 	method, path, body := "GET", "/runtime/status", any(nil)
 	if domain == "memory" {
+		explicit := map[string]bool{}
+		f.Visit(func(flag *flag.Flag) { explicit[flag.Name] = true })
 		if library != "" {
 			if !safeID.MatchString(library) || !strings.HasPrefix(library, "memlib_") {
 				return errors.New("--library requires a valid memlib_ ID")
 			}
-			explicitProject := false
-			f.Visit(func(flag *flag.Flag) {
-				if flag.Name == "project" {
-					explicitProject = true
-				}
-			})
-			if global || explicitProject {
+			if global || explicit["project"] {
 				return errors.New("--library cannot be combined with --project or --global")
 			}
 			project = ""
+		}
+		if action == "tree" && global && explicit["project"] {
+			return errors.New("--global cannot be combined with --project")
 		}
 		scope = "global"
 		if project != "" && !global {
@@ -408,7 +432,7 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 			scope = "library"
 		}
 		switch action {
-		case "index":
+		case "index", "tree":
 			params := url.Values{"includeGlobal": {strconv.FormatBool(global || project == "" && library == "")}}
 			if project != "" {
 				params.Set("projectId", project)
@@ -416,24 +440,76 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 			if library != "" {
 				params.Set("libraryId", library)
 			}
-			path = "/memory/index?" + params.Encode()
+			if action == "tree" {
+				if explicit["root"] && !aibMemoryID(root) {
+					return errors.New("--root requires a valid mem_ ID")
+				}
+				if depth < 1 || depth > 8 {
+					return errors.New("--depth must be between 1 and 8")
+				}
+				if root != "" {
+					params.Set("rootId", root)
+				}
+				if explicit["depth"] {
+					params.Set("depth", strconv.Itoa(depth))
+				}
+				if tag != "" {
+					params.Set("tag", tag)
+				}
+				if headings {
+					params.Set("includeHeadings", "true")
+				}
+			}
+			path = "/memory/" + action + "?" + params.Encode()
 		case "search":
 			if strings.TrimSpace(query) == "" {
 				return errors.New("search requires --query")
 			}
 			method, path = "POST", "/memory/search"
-			body = map[string]any{"query": query, "projectId": project, "includeGlobal": global || project == "" && library == ""}
-			if library != "" {
-				body.(map[string]any)["libraryId"] = library
+			if explicit["subtree"] && !aibMemoryID(subtree) {
+				return errors.New("--subtree requires a valid mem_ ID")
 			}
+			if expandLinks != 0 && expandLinks != 1 {
+				return errors.New("--expand-links must be 0 or 1")
+			}
+			data := map[string]any{"query": query, "projectId": project, "includeGlobal": global || project == "" && library == ""}
+			if library != "" {
+				data["libraryId"] = library
+			}
+			if subtree != "" {
+				data["subtreeId"] = subtree
+			}
+			if explicit["expand-links"] {
+				data["expandLinks"] = expandLinks
+			}
+			body = data
 		case "read":
 			if !safeID.MatchString(id) {
 				return errors.New("memory read requires a valid ID")
 			}
 			path = "/memory/items/" + url.PathEscape(id)
+			if section != "" {
+				path += "?" + (url.Values{"section": {section}}).Encode()
+			}
+		case "archive":
+			if !aibMemoryID(id) || version < 1 {
+				return errors.New("memory archive requires a valid mem_ ID and a positive --expected-version")
+			}
+			method, path = "POST", "/memory/items/"+url.PathEscape(id)+"/delete"
+			data := map[string]any{"expectedVersion": version}
+			if permanent {
+				data["permanent"] = true
+			}
+			body = data
 		case "save":
 			if title == "" || summary == "" || contentFile == "" || id != "" && (version < 1 || !safeID.MatchString(id)) {
 				return errors.New("save requires title, summary, content-file and the expected version when updating")
+			}
+			if explicit["parent"] && clearParent {
+				return errors.New("--parent cannot be combined with --clear-parent")
+			}
+			if explicit["parent"] && !aibMemoryID(parent) {
+				return errors.New("--parent requires a valid mem_ ID")
 			}
 			reader := in
 			var file *os.File
@@ -466,6 +542,19 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 			}
 			if tags != "" {
 				data["tags"] = strings.Split(tags, ",")
+			}
+			if explicit["parent"] || clearParent {
+				data["parentId"] = parent
+			}
+			if explicit["aliases"] {
+				values := []string{}
+				if aliases != "" {
+					values = strings.Split(aliases, ",")
+				}
+				data["aliases"] = values
+			}
+			if explicit["order"] {
+				data["sortOrder"] = order
 			}
 			body = data
 		}
@@ -504,8 +593,89 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 	if err != nil {
 		return err
 	}
+	if domain == "memory" && action == "tree" && *format == "compact" {
+		return printAIBMemoryTree(out, raw, headings)
+	}
 	return printAIB(out, raw, *format)
 }
+
+func aibMemoryID(id string) bool {
+	return strings.HasPrefix(id, "mem_") && len(id) > len("mem_") && safeID.MatchString(id)
+}
+
+func printAIBMemoryTree(out io.Writer, raw json.RawMessage, headings bool) error {
+	type node struct {
+		ID         string `json:"id"`
+		Title      string `json:"title"`
+		Summary    string `json:"summary"`
+		Pinned     bool   `json:"pinned"`
+		ChildCount int    `json:"childCount"`
+		LinkCount  int    `json:"linkCount"`
+		Headings   []struct {
+			Level int    `json:"level"`
+			Text  string `json:"text"`
+		} `json:"headings"`
+		Children []node `json:"children"`
+	}
+	var result struct {
+		Nodes        []node `json:"nodes"`
+		TotalMatched int    `json:"totalMatched"`
+		Truncated    bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return err
+	}
+	var output strings.Builder
+	shown := 0
+	var render func([]node, string)
+	render = func(nodes []node, indent string) {
+		for _, item := range nodes {
+			shown++
+			fmt.Fprintf(&output, "%s%s %s", indent, aibTerminalText(item.ID), aibTerminalText(item.Title))
+			if item.Pinned {
+				output.WriteString(" ★")
+			}
+			fmt.Fprintf(&output, " [children:%d] [links:%d]", item.ChildCount, item.LinkCount)
+			if item.Summary != "" {
+				fmt.Fprintf(&output, "  %s", aibTerminalText(item.Summary))
+			}
+			output.WriteByte('\n')
+			if headings {
+				for _, heading := range item.Headings {
+					if heading.Level >= 1 && heading.Level <= 3 {
+						fmt.Fprintf(&output, "%s  %s %s\n", indent, strings.Repeat("#", heading.Level), aibTerminalText(heading.Text))
+					}
+				}
+			}
+			render(item.Children, indent+"  ")
+		}
+	}
+	render(result.Nodes, "")
+	if result.Truncated {
+		fmt.Fprintf(&output, "Showing %d of %d matched memories.\n", shown, result.TotalMatched)
+	} else if shown == 0 {
+		output.WriteString("No matching memories.\n")
+	}
+	_, err := io.WriteString(out, output.String())
+	return err
+}
+
+func aibTerminalText(value string) string {
+	if !strings.ContainsFunc(value, unicode.IsControl) {
+		return value
+	}
+	var escaped strings.Builder
+	for _, r := range value {
+		if unicode.IsControl(r) {
+			quoted := strconv.QuoteRune(r)
+			escaped.WriteString(quoted[1 : len(quoted)-1])
+		} else {
+			escaped.WriteRune(r)
+		}
+	}
+	return escaped.String()
+}
+
 func aibLogin(ctx context.Context, endpoint, email string, passwordStdin, tokenStdin bool, in io.Reader, out io.Writer, format string) error {
 	if err := aibEndpoint(endpoint); err != nil {
 		return err

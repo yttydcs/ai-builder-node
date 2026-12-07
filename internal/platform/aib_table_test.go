@@ -73,6 +73,9 @@ func TestAIBTableCommands(t *testing.T) {
 	run("", "claim", "tbl_test", "--limit", "10", "--lease-seconds", "90")
 	run("", "release", "tbl_test", "--claim-token", "tclaim_fixture", "--row", "row_x")
 	run("", "delete-rows", "tbl_test", "--row", "row_x", "--row", "row_y")
+	if raw := run("", "delete", "tbl_test", "--format", "json"); raw != "{\"ok\":true}\n" {
+		t.Fatal(raw)
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -81,7 +84,7 @@ func TestAIBTableCommands(t *testing.T) {
 		"GET /api/v1/tables/tbl_test", "POST /api/v1/tables/tbl_test/query", "GET /api/v1/tables/tbl_test", "POST /api/v1/tables/tbl_test/query",
 		"GET /api/v1/tables/tbl_test/rows/row_x", "POST /api/v1/tables/tbl_test/rows/append", "POST /api/v1/tables/tbl_test/rows/upsert",
 		"POST /api/v1/tables/tbl_test/rows/patch", "POST /api/v1/tables/tbl_test/rows/claim", "POST /api/v1/tables/tbl_test/rows/release",
-		"POST /api/v1/tables/tbl_test/rows/delete",
+		"POST /api/v1/tables/tbl_test/rows/delete", "POST /api/v1/tables/tbl_test/delete",
 	}
 	if !reflect.DeepEqual(requests, expected) {
 		t.Fatal(requests)
@@ -89,7 +92,7 @@ func TestAIBTableCommands(t *testing.T) {
 	if bodies[2]["projectId"] != "project_explicit" || bodies[4]["minRevision"] != float64(8) ||
 		bodies[4]["filter"].(map[string]any)["value"] != "支付" || bodies[8]["rows"].([]any)[0].(map[string]any)["标题"] != "支付" ||
 		bodies[9]["keyColumn"] != "标题" || bodies[11]["leaseSeconds"] != float64(90) || bodies[12]["claimToken"] != "tclaim_fixture" ||
-		!reflect.DeepEqual(bodies[13]["rowIds"], []any{"row_x", "row_y"}) {
+		!reflect.DeepEqual(bodies[13]["rowIds"], []any{"row_x", "row_y"}) || bodies[14] == nil || len(bodies[14]) != 0 {
 		t.Fatal(bodies)
 	}
 }
@@ -102,11 +105,25 @@ func TestAIBTableInputValidation(t *testing.T) {
 		{"table", "append", "tbl_x", "--file", "-", "--data", "[]"},
 		{"table", "get", "tbl_x"},
 		{"table", "delete-rows", "tbl_x"},
+		{"table", "delete", "row_x"},
+		{"table", "delete", "tbl_"},
 		{"table", "release", "tbl_x"},
 	} {
 		err := RunAIB(context.Background(), args, strings.NewReader(""), io.Discard)
 		if err == nil || strings.Contains(err.Error(), "sign in") {
 			t.Fatal(args, err)
 		}
+	}
+}
+
+func TestAIBTableCompactEscapesTerminalControls(t *testing.T) {
+	raw := json.RawMessage(`{"columns":[{"id":"col_example","name":"Name\u001b[31m"}],"rows":[{"id":"row_example\u0007","cells":{"col_example":"A\u009b2J\tB\nC"}}],"nextCursor":"cursor\u007f"}`)
+	var out bytes.Buffer
+	if err := printAIBTablePage(context.Background(), nil, &out, "tbl_example", raw); err != nil {
+		t.Fatal(err)
+	}
+	want := "row_id\tName\\x1b[31m\nrow_example\\a\tA\\u009b2J\\tB\\nC\nnextCursor\tcursor\\x7f\n"
+	if out.String() != want {
+		t.Fatalf("got %q, want %q", out.String(), want)
 	}
 }

@@ -82,6 +82,146 @@ func TestAIBCLIHelpAndRuntimeSubcommands(t *testing.T) {
 		}
 	}
 }
+func TestAIBMemoryPhaseOneRequests(t *testing.T) {
+	t.Setenv("AIB_SESSION_TOKEN", "asess_example")
+	t.Setenv("AIB_PROJECT_ID", "project_example")
+	type request struct {
+		method, path string
+		body         map[string]any
+	}
+	requests := make(chan request, 16)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := request{method: r.Method, path: r.URL.RequestURI()}
+		if r.Method == "POST" {
+			if err := json.NewDecoder(r.Body).Decode(&got.body); err != nil {
+				t.Error(err)
+			}
+		}
+		requests <- got
+		switch r.URL.Path {
+		case "/api/v1/memory/tree":
+			io.WriteString(w, `{"nodes":[{"id":"mem_root","title":"Root","summary":"Root hint","pinned":true,"childCount":1,"linkCount":2,"headings":[{"level":1,"text":"Start"}],"children":[{"id":"mem_child","title":"Child","children":[]}]}],"totalMatched":2,"truncated":false}`)
+		case "/api/v1/memory/items/mem_child":
+			item := `{"item":{"id":"mem_child","title":"Child","content":"## Deploy & verify\nSteps\u001b[31m","ancestors":[{"id":"mem_root","title":"Root"}],"children":[{"id":"mem_leaf","title":"Leaf"}],"links":[{"kind":"table","targetId":"tbl_example","label":"Examples"}],"backlinks":[{"id":"mem_source","title":"Source"}]}`
+			if r.URL.Query().Has("section") {
+				item += `,"section":"Deploy & verify","sectionMatched":true`
+			}
+			io.WriteString(w, item+"}")
+		default:
+			io.WriteString(w, `{"ok":true}`)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("AIB_RUNTIME_ENDPOINT", server.URL)
+
+	run := func(method, path string, args ...string) (string, map[string]any) {
+		t.Helper()
+		var out bytes.Buffer
+		if err := RunAIB(context.Background(), append([]string{"memory"}, args...), strings.NewReader("Example body"), &out); err != nil {
+			t.Fatal(args, err)
+		}
+		select {
+		case got := <-requests:
+			if got.method != method || got.path != path {
+				t.Fatalf("%v sent %s %s, want %s %s", args, got.method, got.path, method, path)
+			}
+			return out.String(), got.body
+		default:
+			t.Fatalf("%v made no request", args)
+			return "", nil
+		}
+	}
+	out, _ := run("GET", "/api/v1/memory/tree?depth=2&includeGlobal=false&includeHeadings=true&libraryId=memlib_example&rootId=mem_root&tag=test", "tree", "--library", "memlib_example", "--root", "mem_root", "--depth", "2", "--tag", "test", "--headings")
+	if out != "mem_root Root \u2605 [children:1] [links:2]  Root hint\n  # Start\n  mem_child Child [children:0] [links:0]\n" {
+		t.Fatal(out)
+	}
+	out, _ = run("GET", "/api/v1/memory/tree?includeGlobal=true", "tree", "--global", "--format", "json")
+	if !json.Valid([]byte(out)) || !strings.Contains(out, `"children"`) {
+		t.Fatal(out)
+	}
+	_, body := run("POST", "/api/v1/memory/search", "search", "--query", "Example", "--subtree", "mem_root", "--expand-links", "1")
+	if body["subtreeId"] != "mem_root" || body["expandLinks"] != float64(1) || body["projectId"] != "project_example" {
+		t.Fatal(body)
+	}
+	assertCompactRead := func(out string) map[string]any {
+		t.Helper()
+		var response map[string]any
+		if err := json.Unmarshal([]byte(out), &response); err != nil || strings.Count(out, "\n") != 1 || strings.ContainsRune(out, '\x1b') {
+			t.Fatalf("expected compact JSON with escaped controls, got %q", out)
+		}
+		item := response["item"].(map[string]any)
+		if item["content"] != "## Deploy & verify\nSteps\x1b[31m" {
+			t.Fatalf("unexpected content: %q", item["content"])
+		}
+		for field, id := range map[string]string{"ancestors": "mem_root", "children": "mem_leaf", "backlinks": "mem_source"} {
+			if refs, ok := item[field].([]any); !ok || len(refs) != 1 || refs[0].(map[string]any)["id"] != id {
+				t.Fatalf("missing %s in %q", field, out)
+			}
+		}
+		if links, ok := item["links"].([]any); !ok || len(links) != 1 || links[0].(map[string]any)["targetId"] != "tbl_example" {
+			t.Fatalf("missing link in %q", out)
+		}
+		return response
+	}
+	out, _ = run("GET", "/api/v1/memory/items/mem_child", "read", "mem_child")
+	assertCompactRead(out)
+	out, _ = run("GET", "/api/v1/memory/items/mem_child?section=Deploy+%26+verify", "read", "mem_child", "--section", "Deploy & verify", "--format", "compact")
+	if response := assertCompactRead(out); response["sectionMatched"] != true || response["section"] != "Deploy & verify" {
+		t.Fatal(response)
+	}
+	save := []string{"save", "--id", "mem_child", "--expected-version", "2", "--title", "Example", "--summary", "Hint", "--content-file", "-"}
+	_, body = run("POST", "/api/v1/memory/items/mem_child", save...)
+	for _, key := range []string{"parentId", "aliases", "sortOrder"} {
+		if _, present := body[key]; present {
+			t.Fatal("unset flag altered update", body)
+		}
+	}
+	_, body = run("POST", "/api/v1/memory/items/mem_child", append(save, "--parent", "mem_root", "--aliases", "alpha,beta", "--order", "-2")...)
+	aliases, ok := body["aliases"].([]any)
+	if body["parentId"] != "mem_root" || body["sortOrder"] != float64(-2) || !ok || len(aliases) != 2 || aliases[0] != "alpha" || aliases[1] != "beta" {
+		t.Fatal(body)
+	}
+	_, body = run("POST", "/api/v1/memory/items/mem_child", append(save, "--clear-parent", "--aliases", "", "--order", "0")...)
+	aliases, ok = body["aliases"].([]any)
+	if body["parentId"] != "" || body["sortOrder"] != float64(0) || !ok || len(aliases) != 0 {
+		t.Fatal(body)
+	}
+	_, body = run("POST", "/api/v1/memory/items/mem_child/delete", "archive", "mem_child", "--expected-version", "3")
+	if body["expectedVersion"] != float64(3) || len(body) != 1 {
+		t.Fatal(body)
+	}
+	_, body = run("POST", "/api/v1/memory/items/mem_child/delete", "archive", "mem_child", "--expected-version", "4", "--permanent")
+	if body["expectedVersion"] != float64(4) || body["permanent"] != true {
+		t.Fatal(body)
+	}
+	for _, args := range [][]string{
+		{"tree", "--depth", "0"}, {"tree", "--root", "tbl_example"}, {"tree", "--global", "--project", "project_example"},
+		{"search", "--query", "Example", "--expand-links", "2"}, {"search", "--query", "Example", "--subtree", "../example"},
+		{"archive", "mem_child"}, {"archive", "tbl_example", "--expected-version", "1"},
+		append(save, "--parent", "mem_root", "--clear-parent"),
+		append(save, "--parent", ""),
+	} {
+		if err := RunAIB(context.Background(), append([]string{"memory"}, args...), strings.NewReader("Example body"), io.Discard); err == nil {
+			t.Fatalf("accepted invalid flags: %v", args)
+		}
+	}
+	if len(requests) != 0 {
+		t.Fatal("invalid arguments sent requests")
+	}
+}
+
+func TestAIBMemoryTreeEscapesTerminalControls(t *testing.T) {
+	raw := json.RawMessage(`{"nodes":[{"id":"mem_root\u0007","title":"Title\u001b[31m","summary":"Summary\u009b2J\nnext\tfield","headings":[{"level":1,"text":"Résumé\u007f\u001b]52;example"}],"children":[]}],"totalMatched":1}`)
+	var out bytes.Buffer
+	if err := printAIBMemoryTree(&out, raw, true); err != nil {
+		t.Fatal(err)
+	}
+	want := "mem_root\\a Title\\x1b[31m [children:0] [links:0]  Summary\\u009b2J\\nnext\\tfield\n  # Résumé\\x7f\\x1b]52;example\n"
+	if out.String() != want {
+		t.Fatalf("got %q, want %q", out.String(), want)
+	}
+}
+
 func TestAIBAuthPrivateCredentialsAndLogout(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
