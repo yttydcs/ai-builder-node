@@ -245,13 +245,14 @@ func runKubernetesClusterOperation(ctx context.Context, r RemoteRequest) (json.R
 			return nil, remoteError("PVC_ACCESS_MODE_MISMATCH", "The workspace PVC does not support the configured access mode")
 		}
 		if mode == corev1.ReadWriteOnce {
-			// The first Pod may self-match; later Pods must attach on that host.
+			// Prefer co-locating Workers on the host holding the RWO PVC; using
+			// required PodAffinity deadlocks scheduling when zero Pods exist yet.
 			hash := sha256.Sum256([]byte(name))
 			selector := map[string]string{"aib.io/workspace-pvc": hex.EncodeToString(hash[:16])}
 			for key, value := range selector {
 				podLabels[key] = value
 			}
-			affinity = &corev1.Affinity{PodAffinity: &corev1.PodAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{LabelSelector: &metav1.LabelSelector{MatchLabels: selector}, TopologyKey: "kubernetes.io/hostname"}}}}
+			affinity = &corev1.Affinity{PodAffinity: &corev1.PodAffinity{PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{Weight: 100, PodAffinityTerm: corev1.PodAffinityTerm{LabelSelector: &metav1.LabelSelector{MatchLabels: selector}, TopologyKey: "kubernetes.io/hostname"}}}}}
 		}
 		workspace.VolumeSource = corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: name}}
 	}

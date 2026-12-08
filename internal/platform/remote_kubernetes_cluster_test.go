@@ -208,6 +208,56 @@ func TestRemoteKubernetesClusterResources(t *testing.T) {
 	}
 }
 
+func TestRemoteKubernetesClusterSharedRWOPVCPodAffinity(t *testing.T) {
+	api := newClusterKubeAPI()
+	grant, _ := fakeKubeGrant(t, api.serve)
+	spec := &RemoteClusterPodSpec{
+		ClusterMachineID:           "machine_rwo_test",
+		WorkerID:                   "w-rwo-1",
+		PodName:                    "aib-worker-w-rwo-1",
+		Namespace:                  "agents",
+		Image:                      "worker:fixture",
+		ImagePullPolicy:            "IfNotPresent",
+		ControllerURL:              "http://controller.invalid:24000",
+		EnrollmentToken:            "enroll_synthetic",
+		WorkspaceStorage:           "pvc",
+		WorkspaceStorageAccessMode: "rwo",
+		StorageSizeGiB:             40,
+		SharedWorkspace:            true,
+	}
+	if _, err := runKubernetesClusterOperation(context.Background(), RemoteRequest{
+		RemoteGrant: grant,
+		Kind:        "kubernetes_cluster_ensure_pod",
+		ClusterPod:  spec,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	api.mu.Lock()
+	var pod corev1.Pod
+	_ = json.Unmarshal(api.objects["/api/v1/namespaces/agents/pods/"+spec.PodName], &pod)
+	var pvc corev1.PersistentVolumeClaim
+	_ = json.Unmarshal(api.objects["/api/v1/namespaces/agents/persistentvolumeclaims/aib-ws-machine-rwo-test"], &pvc)
+	api.mu.Unlock()
+
+	if len(pvc.Spec.AccessModes) != 1 || pvc.Spec.AccessModes[0] != corev1.ReadWriteOnce {
+		t.Fatalf("expected ReadWriteOnce PVC, got %v", pvc.Spec.AccessModes)
+	}
+	pvcTag := pod.Labels["aib.io/workspace-pvc"]
+	if pvcTag == "" {
+		t.Fatal("expected aib.io/workspace-pvc label on RWO Worker Pod")
+	}
+	if pod.Spec.Affinity == nil || pod.Spec.Affinity.PodAffinity == nil {
+		t.Fatal("expected PodAffinity for shared RWO PVC")
+	}
+	if len(pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 0 {
+		t.Fatal("required PodAffinity deadlocks first Pod scheduling when no matching Pod exists yet")
+	}
+	pref := pod.Spec.Affinity.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution
+	if len(pref) != 1 || pref[0].Weight != 100 || pref[0].PodAffinityTerm.TopologyKey != "kubernetes.io/hostname" || pref[0].PodAffinityTerm.LabelSelector.MatchLabels["aib.io/workspace-pvc"] != pvcTag {
+		t.Fatalf("unexpected preferred PodAffinity: %+v", pref)
+	}
+}
+
 func TestRemoteKubernetesNodeLifecycle(t *testing.T) {
 	api := newClusterKubeAPI()
 	grant, _ := fakeKubeGrant(t, api.serve)
