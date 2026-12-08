@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -495,5 +497,120 @@ func TestUnattendedWorktreeFallbackChecksParentGit(t *testing.T) {
 	}
 	if err := checkOutsideGitWorktree(subdir); err == nil {
 		t.Fatal("unattended fallback would open a subdirectory of a Git checkout")
+	}
+}
+
+func TestManagedParallelMultiSubrepoSyncProgressAndSingleBranch(t *testing.T) {
+	root := t.TempDir()
+	r := m3Runtime(t, root)
+
+	subrepos := make([]repoEntry, 0, 8)
+	sources := make([]string, 0, 8)
+	for i := 0; i < 8; i++ {
+		name := fmt.Sprintf("svc-%02d", i)
+		src := filepath.Join(root, "src", name)
+		m3Repo(t, src)
+		m1Git(t, src, "branch", "extra-unused")
+		m1Git(t, src, "tag", "v0.1.0")
+		sources = append(sources, src)
+		subrepos = append(subrepos, repoEntry{
+			RelPath:       "repo/" + name,
+			RemoteURL:     src,
+			DefaultBranch: "main",
+		})
+	}
+
+	base := filepath.Join(root, "managed-primary", "base")
+	c := Command{
+		SessionID: "session_parallel_sync",
+		Payload: map[string]any{
+			"cwd":          base,
+			"locationMode": "managed",
+			"repoManifest": repoManifest{Subrepos: subrepos},
+		},
+	}
+	if _, err := r.ensureManagedPrimary(c); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 8; i++ {
+		name := fmt.Sprintf("svc-%02d", i)
+		dst := filepath.Join(base, "repo", name)
+		if _, err := os.Stat(filepath.Join(dst, ".git")); err != nil {
+			t.Fatalf("missing subrepo %s: %v", name, err)
+		}
+		if tags := strings.TrimSpace(m1Git(t, dst, "tag", "-l")); tags != "" {
+			t.Fatalf("expected --no-tags clone for %s, got tags %q", name, tags)
+		}
+		if branches := m1Git(t, dst, "branch", "-r"); strings.Contains(branches, "extra-unused") {
+			t.Fatalf("expected --single-branch clone for %s, got %q", name, branches)
+		}
+	}
+
+	entries, err := os.ReadDir(filepath.Join(base, "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".aib-clone-") {
+			t.Fatalf("leftover staging directory: %s", entry.Name())
+		}
+	}
+
+	progressNotices := 0
+	r.store.mu.Lock()
+	for _, item := range r.store.data.Outbox {
+		if bytes.Contains(item.Body, []byte("workspace_repo_sync")) {
+			progressNotices++
+		}
+	}
+	r.store.mu.Unlock()
+	if progressNotices < 2 {
+		t.Fatalf("expected workspace_repo_sync progress notices, got %d", progressNotices)
+	}
+
+	// Advance one source repo and verify parallel syncManaged fetches it cleanly.
+	m3Write(t, filepath.Join(sources[0], "file.txt"), "parallel-updated\n")
+	m1Git(t, sources[0], "add", ".")
+	m1Git(t, sources[0], "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "advance")
+	syncCmd := Command{
+		SessionID: "session_parallel_sync",
+		Payload: map[string]any{
+			"cwd":          filepath.Join(root, "managed-primary"),
+			"locationMode": "managed",
+			"repoManifest": repoManifest{Subrepos: subrepos},
+		},
+	}
+	if _, err := r.syncManaged(syncCmd); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(base, "repo", "svc-00", "file.txt"))
+	if err != nil || string(raw) != "parallel-updated\n" {
+		t.Fatalf("expected updated file after parallel syncManaged, got %q err=%v", string(raw), err)
+	}
+}
+
+func TestManagedCloneFailureLeavesNoPartialDir(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	m3Repo(t, src)
+	r := m3Runtime(t, root)
+
+	target := filepath.Join(root, "dest", "repo-a")
+	err := r.cloneRepositoryIfMissing(context.Background(), target, src, "nonexistent-branch", nil)
+	if err == nil {
+		t.Fatal("expected clone error for nonexistent branch")
+	}
+	if _, statErr := os.Lstat(target); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("failed clone left target behind: %v", statErr)
+	}
+	entries, readErr := os.ReadDir(filepath.Dir(target))
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".aib-clone-") {
+			t.Fatalf("failed clone left staging dir behind: %s", entry.Name())
+		}
 	}
 }

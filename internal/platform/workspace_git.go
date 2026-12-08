@@ -14,8 +14,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const managedSyncConcurrency = 6
 
 type repoManifest struct {
 	PrimaryRemoteURL string      `json:"primaryRemoteUrl,omitempty"`
@@ -361,25 +365,51 @@ func (r *Runtime) resolveRemoteSource(ctx context.Context, remote string) (strin
 	return remote, nil
 }
 
+func (r *Runtime) cloneRepository(ctx context.Context, cwd, resolvedRemote, branch string, env []string) error {
+	cleanCwd := filepath.Clean(cwd)
+	baseName := filepath.Base(cleanCwd)
+	if baseName == "" || baseName == "." || baseName == ".." {
+		return errors.New("invalid Git checkout directory")
+	}
+	parent, err := r.gitDirectory(filepath.Dir(cleanCwd))
+	if err != nil {
+		return err
+	}
+	if _, statErr := os.Lstat(cleanCwd); statErr == nil {
+		if _, err := AllowedDirectory(r.cfg.Roots, cleanCwd); err != nil {
+			return err
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+	target := filepath.Join(parent, baseName)
+	tmpDir, err := os.MkdirTemp(parent, ".aib-clone-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	args := []string{"clone", "--single-branch", "--no-tags"}
+	if branch != "" {
+		args = append(args, "--branch", branch)
+	}
+	args = append(args, "--", resolvedRemote, tmpDir)
+	if _, err := runGit(ctx, parent, env, nil, args...); err != nil {
+		return err
+	}
+	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("prepare checkout target: %w", err)
+	}
+	return os.Rename(tmpDir, target)
+}
+
 func (r *Runtime) cloneRepositoryIfMissing(ctx context.Context, cwd, remote, branch string, env []string) error {
 	resolvedRemote, err := r.resolveRemoteSource(ctx, remote)
 	if err != nil {
 		return err
 	}
 	if _, err := os.Lstat(filepath.Join(cwd, ".git")); errors.Is(err, os.ErrNotExist) {
-		if _, err := r.gitDirectory(filepath.Dir(cwd)); err != nil {
-			return err
-		}
-		if _, err := r.gitDirectory(cwd); err != nil {
-			return err
-		}
-		args := []string{"clone"}
-		if branch != "" {
-			args = append(args, "--branch", branch)
-		}
-		args = append(args, "--", resolvedRemote, cwd)
-		_, err := runGit(ctx, filepath.Dir(cwd), env, nil, args...)
-		return err
+		return r.cloneRepository(ctx, cwd, resolvedRemote, branch, env)
 	} else if err != nil {
 		return err
 	}
@@ -389,6 +419,178 @@ func (r *Runtime) cloneRepositoryIfMissing(ctx context.Context, cwd, remote, bra
 	}
 	_, err = probeGitInfo(ctx, r.cfg.Roots, cwd)
 	return err
+}
+
+func (r *Runtime) emitWorkspaceSyncProgress(sessionID, text string, completed, total int, relPath string) {
+	if sessionID == "" || r.store == nil {
+		return
+	}
+	id, _ := r.store.Credentials()
+	if id == "" {
+		return
+	}
+	data := map[string]any{
+		"kind":      "workspace_repo_sync",
+		"completed": completed,
+		"total":     total,
+	}
+	if relPath != "" {
+		data["relPath"] = relPath
+	}
+	_ = r.emit(sessionID, "notice", text, data)
+}
+
+func missingGitRepo(cwd string) bool {
+	_, err := os.Lstat(filepath.Join(cwd, ".git"))
+	return errors.Is(err, os.ErrNotExist)
+}
+
+func (r *Runtime) runManagedRepoManifest(ctx context.Context, sessionID, base string, manifest repoManifest, authPool *gitAuthPool, syncExisting bool) error {
+	total := len(manifest.Subrepos)
+	if manifest.PrimaryRemoteURL != "" {
+		total++
+	}
+	if total == 0 {
+		return nil
+	}
+
+	missingCount := 0
+	if manifest.PrimaryRemoteURL != "" && missingGitRepo(base) {
+		missingCount++
+	}
+	for _, repo := range manifest.Subrepos {
+		if missingGitRepo(filepath.Join(base, filepath.FromSlash(repo.RelPath))) {
+			missingCount++
+		}
+	}
+
+	emitProgress := sessionID != "" && (missingCount > 0 || (syncExisting && total > 1))
+	workers := min(managedSyncConcurrency, max(1, len(manifest.Subrepos)))
+	if emitProgress {
+		if missingCount > 0 {
+			r.emitWorkspaceSyncProgress(sessionID, fmt.Sprintf("正在同步项目仓库（共 %d 个，待克隆 %d 个）...", total, missingCount), 0, total, "")
+		} else {
+			r.emitWorkspaceSyncProgress(sessionID, fmt.Sprintf("正在同步项目仓库（共 %d 个）...", total), 0, total, "")
+		}
+	}
+
+	var completed atomic.Int32
+	reportDone := func(relPath string, wasMissing bool) {
+		done := int(completed.Add(1))
+		if !emitProgress {
+			return
+		}
+		if done == total {
+			r.emitWorkspaceSyncProgress(sessionID, fmt.Sprintf("项目仓库同步完成（%d/%d）。", done, total), done, total, relPath)
+			return
+		}
+		if wasMissing || done%4 == 0 {
+			r.emitWorkspaceSyncProgress(sessionID, fmt.Sprintf("正在同步项目仓库（%d/%d）：%s", done, total, relPath), done, total, relPath)
+		}
+	}
+
+	if manifest.PrimaryRemoteURL != "" {
+		env, err := authPool.envFor(manifest.PrimaryRemoteURL)
+		if err != nil {
+			return err
+		}
+		wasMissing := missingGitRepo(base)
+		var errPrimary error
+		if syncExisting {
+			errPrimary = r.syncRepository(ctx, base, manifest.PrimaryRemoteURL, manifest.DefaultBranch, env)
+		} else {
+			errPrimary = r.cloneRepositoryIfMissing(ctx, base, manifest.PrimaryRemoteURL, manifest.DefaultBranch, env)
+		}
+		if errPrimary != nil {
+			return errPrimary
+		}
+		reportDone(".", wasMissing)
+	} else {
+		if _, err := r.gitDirectory(base); err != nil {
+			return err
+		}
+	}
+
+	if len(manifest.Subrepos) == 0 {
+		return nil
+	}
+
+	type subrepoTask struct {
+		relPath    string
+		cwd        string
+		remote     string
+		branch     string
+		env        []string
+		wasMissing bool
+	}
+	tasks := make([]subrepoTask, 0, len(manifest.Subrepos))
+	for _, repo := range manifest.Subrepos {
+		if manifest.PrimaryRemoteURL != "" {
+			if err := r.excludeGitPath(ctx, base, repo.RelPath+"/"); err != nil {
+				return err
+			}
+		}
+		env, err := authPool.envFor(repo.RemoteURL)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(base, filepath.FromSlash(repo.RelPath))
+		if _, err := r.gitDirectory(filepath.Dir(target)); err != nil {
+			return err
+		}
+		tasks = append(tasks, subrepoTask{
+			relPath:    repo.RelPath,
+			cwd:        target,
+			remote:     repo.RemoteURL,
+			branch:     repo.DefaultBranch,
+			env:        env,
+			wasMissing: missingGitRepo(target),
+		})
+	}
+
+	syncCtx, syncCancel := context.WithCancel(ctx)
+	defer syncCancel()
+
+	taskCh := make(chan subrepoTask, len(tasks))
+	for _, t := range tasks {
+		taskCh <- t
+	}
+	close(taskCh)
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for task := range taskCh {
+				if syncCtx.Err() != nil {
+					return
+				}
+				var err error
+				if syncExisting {
+					err = r.syncRepository(syncCtx, task.cwd, task.remote, task.branch, task.env)
+				} else {
+					err = r.cloneRepositoryIfMissing(syncCtx, task.cwd, task.remote, task.branch, task.env)
+				}
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("sync %s: %w", task.relPath, err)
+						syncCancel()
+					}
+					errMu.Unlock()
+					return
+				}
+				reportDone(task.relPath, task.wasMissing)
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
 }
 
 func (r *Runtime) ensureManagedPrimary(c Command) (string, error) {
@@ -413,28 +615,8 @@ func (r *Runtime) ensureManagedPrimary(c Command) (string, error) {
 	defer authPool.close()
 	ctx, cancel := context.WithTimeout(r.ctx, managedSyncTimeout(len(manifest.Subrepos)))
 	defer cancel()
-	if manifest.PrimaryRemoteURL != "" {
-		env, err := authPool.envFor(manifest.PrimaryRemoteURL)
-		if err != nil {
-			return "", err
-		}
-		if err := r.cloneRepositoryIfMissing(ctx, base, manifest.PrimaryRemoteURL, manifest.DefaultBranch, env); err != nil {
-			return "", err
-		}
-	}
-	for _, repo := range manifest.Subrepos {
-		if manifest.PrimaryRemoteURL != "" {
-			if err := r.excludeGitPath(ctx, base, repo.RelPath+"/"); err != nil {
-				return "", err
-			}
-		}
-		env, err := authPool.envFor(repo.RemoteURL)
-		if err != nil {
-			return "", err
-		}
-		if err := r.cloneRepositoryIfMissing(ctx, filepath.Join(base, filepath.FromSlash(repo.RelPath)), repo.RemoteURL, repo.DefaultBranch, env); err != nil {
-			return "", err
-		}
+	if err := r.runManagedRepoManifest(ctx, c.SessionID, base, manifest, authPool, false); err != nil {
+		return "", err
 	}
 	return base, nil
 }
@@ -446,19 +628,7 @@ func (r *Runtime) syncRepository(ctx context.Context, cwd, remote, branch string
 		return err
 	}
 	if _, err := os.Lstat(filepath.Join(cwd, ".git")); errors.Is(err, os.ErrNotExist) {
-		if _, err := r.gitDirectory(filepath.Dir(cwd)); err != nil {
-			return err
-		}
-		if _, err := r.gitDirectory(cwd); err != nil {
-			return err
-		}
-		args := []string{"clone"}
-		if branch != "" {
-			args = append(args, "--branch", branch)
-		}
-		args = append(args, "--", remote, cwd)
-		_, err := runGit(ctx, filepath.Dir(cwd), env, nil, args...)
-		return err
+		return r.cloneRepository(ctx, cwd, remote, branch, env)
 	} else if err != nil {
 		return err
 	}
@@ -479,7 +649,11 @@ func (r *Runtime) syncRepository(ctx context.Context, cwd, remote, branch string
 	if _, err := runGit(ctx, cwd, env, nil, "remote", "set-url", "origin", remote); err != nil {
 		return err
 	}
-	if _, err := runGit(ctx, cwd, env, nil, "fetch", "--prune", "origin"); err != nil {
+	fetchArgs := []string{"fetch", "--prune", "--no-tags", "origin"}
+	if branch != "" {
+		fetchArgs = append(fetchArgs, "+refs/heads/"+branch+":refs/remotes/origin/"+branch)
+	}
+	if _, err := runGit(ctx, cwd, env, nil, fetchArgs...); err != nil {
 		return err
 	}
 	ref := "refs/remotes/origin/HEAD"
@@ -508,32 +682,8 @@ func (r *Runtime) syncManaged(c Command) (string, error) {
 		return "", err
 	}
 	base := filepath.Join(dir, "base")
-	if manifest.PrimaryRemoteURL != "" {
-		env, err := authPool.envFor(manifest.PrimaryRemoteURL)
-		if err != nil {
-			return "", err
-		}
-		if err := r.syncRepository(ctx, base, manifest.PrimaryRemoteURL, manifest.DefaultBranch, env); err != nil {
-			return "", err
-		}
-	} else {
-		if _, err := r.gitDirectory(base); err != nil {
-			return "", err
-		}
-	}
-	for _, repo := range manifest.Subrepos {
-		if manifest.PrimaryRemoteURL != "" {
-			if err := r.excludeGitPath(ctx, base, repo.RelPath+"/"); err != nil {
-				return "", err
-			}
-		}
-		env, err := authPool.envFor(repo.RemoteURL)
-		if err != nil {
-			return "", err
-		}
-		if err := r.syncRepository(ctx, filepath.Join(base, filepath.FromSlash(repo.RelPath)), repo.RemoteURL, repo.DefaultBranch, env); err != nil {
-			return "", err
-		}
+	if err := r.runManagedRepoManifest(ctx, c.SessionID, base, manifest, authPool, true); err != nil {
+		return "", err
 	}
 	return base, nil
 }
