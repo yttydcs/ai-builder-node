@@ -24,27 +24,28 @@ const scriptLogLimit = 4 << 20
 const scriptLogTrailer = "[log truncated at 4 MiB]"
 
 type scriptLaunch struct {
-	RunID           string            `json:"runId"`
-	ProjectID       string            `json:"projectId"`
-	Runtime         string            `json:"runtime"`
-	ExecMode        string            `json:"execMode"`
-	Code            string            `json:"code"`
-	Branch          string            `json:"branch"`
-	Deadline        time.Time         `json:"deadline"`
-	TimeoutSeconds  int               `json:"timeoutSeconds"`
-	Cwd             string            `json:"cwd"`
-	LocationMode    string            `json:"locationMode"`
-	RepoManifest    *repoManifest     `json:"repoManifest"`
-	GitCredential   gitCredential            `json:"gitCredential"`
-	GitCredentials  map[string]gitCredential `json:"gitCredentials"`
-	Env             map[string]string `json:"env"`
-	Secrets         []string          `json:"secrets"`
-	SessionToken    string            `json:"sessionToken"`
-	RuntimeEndpoint string            `json:"runtimeEndpoint"`
-	Input           json.RawMessage   `json:"input"`
-	HopCount        int               `json:"hopCount"`
-	Canceled        bool              `json:"canceled"`
-	CancelReason    string            `json:"cancelReason"`
+	GitBootstrapProxy bool                     `json:"gitBootstrapProxy,omitempty"`
+	RunID             string                   `json:"runId"`
+	ProjectID         string                   `json:"projectId"`
+	Runtime           string                   `json:"runtime"`
+	ExecMode          string                   `json:"execMode"`
+	Code              string                   `json:"code"`
+	Branch            string                   `json:"branch"`
+	Deadline          time.Time                `json:"deadline"`
+	TimeoutSeconds    int                      `json:"timeoutSeconds"`
+	Cwd               string                   `json:"cwd"`
+	LocationMode      string                   `json:"locationMode"`
+	RepoManifest      *repoManifest            `json:"repoManifest"`
+	GitCredential     gitCredential            `json:"gitCredential"`
+	GitCredentials    map[string]gitCredential `json:"gitCredentials"`
+	Env               map[string]string        `json:"env"`
+	Secrets           []string                 `json:"secrets"`
+	SessionToken      string                   `json:"sessionToken"`
+	RuntimeEndpoint   string                   `json:"runtimeEndpoint"`
+	Input             json.RawMessage          `json:"input"`
+	HopCount          int                      `json:"hopCount"`
+	Canceled          bool                     `json:"canceled"`
+	CancelReason      string                   `json:"cancelReason"`
 }
 
 type scriptRunEvent struct {

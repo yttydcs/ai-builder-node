@@ -105,27 +105,28 @@ func (s gitCredentialSet) forRemote(remote string) gitCredential {
 
 type gitAuthPool struct {
 	creds    gitCredentialSet
-	envs     map[gitCredential][]string
+	envs     map[string][]string
+	proxy    *gitLoopback
 	cleanups []func()
 }
 
 func newGitAuthPool(creds gitCredentialSet) *gitAuthPool {
 	return &gitAuthPool{
 		creds: creds,
-		envs:  map[gitCredential][]string{},
+		envs:  map[string][]string{},
 	}
 }
 
 func (p *gitAuthPool) envFor(remote string) ([]string, error) {
 	cred := p.creds.forRemote(remote)
-	if env, ok := p.envs[cred]; ok {
+	if env, ok := p.envs[remote]; ok {
 		return env, nil
 	}
-	env, cleanup, err := gitAuth(cred)
+	env, cleanup, err := p.gitAuth(remote, cred)
 	if err != nil {
 		return nil, err
 	}
-	p.envs[cred] = env
+	p.envs[remote] = env
 	p.cleanups = append(p.cleanups, cleanup)
 	return env, nil
 }
@@ -192,7 +193,7 @@ func gitEnvironment() []string {
 	env := []string{}
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
-		if !strings.HasPrefix(strings.ToUpper(key), "GIT_") {
+		if name := strings.ToUpper(key); !strings.HasPrefix(name, "GIT_") && !strings.HasPrefix(name, "AIB_GIT_") && name != "AIB_SESSION_TOKEN" && name != "AIB_RUNTIME_RELAY_KEY" {
 			env = append(env, entry)
 		}
 	}
@@ -227,43 +228,52 @@ func (b *gitOutputBuffer) Write(p []byte) (int, error) {
 }
 func (b *gitOutputBuffer) String() string { return b.buffer.String() }
 
-func gitAuth(credential gitCredential) ([]string, func(), error) {
+func (p *gitAuthPool) gitAuth(remote string, credential gitCredential) ([]string, func(), error) {
 	env := gitEnvironment()
-	if credential.Secret == "" {
-		return env, func() {}, nil
+	noop := func() {}
+	u, parseErr := url.Parse(remote)
+	host, _ := gitRemoteHost(remote)
+	if parseErr == nil && u.Scheme == "https" && host != "" && p.proxy != nil {
+		settings := map[string]string{}
+		if err := gitLoopbackRewrite(settings, "https://"+u.Host+"/", p.proxy.origin+"/"+p.proxy.key+"/"+host+"/", false); err != nil {
+			return nil, nil, err
+		}
+		return convertGitEnv(env, settings), noop, nil
 	}
-	dir, err := os.MkdirTemp("", "aib-git-auth-")
+	if credential.Secret == "" || host == "" {
+		return env, noop, nil
+	}
+	if credential.Type == "ssh_key" && (strings.HasPrefix(remote, "git@") || parseErr == nil && u.Scheme == "ssh") {
+		return memoryGitSSH(env, credential.Secret)
+	}
+	if credential.Type == "ssh_key" && parseErr == nil && u.Scheme == "https" {
+		return env, noop, nil
+	}
+	if parseErr == nil && u.Scheme == "https" && (credential.Type == "api_key" || credential.Type == "password") {
+		return legacyGitHTTPS(env, u, credential)
+	}
+	return nil, nil, errors.New("Git credential requires a matching HTTPS or SSH remote")
+}
+
+func (r *Runtime) bootstrapGitAuth(c Command, creds gitCredentialSet) (*gitAuthPool, error) {
+	pool := newGitAuthPool(creds)
+	if !boolValue(c.Payload, "gitBootstrapProxy") {
+		return pool, nil
+	}
+	if r.client == nil || r.store == nil || !safeID.MatchString(c.ID) {
+		return nil, errors.New("missing Node authorization for Git bootstrap")
+	}
+	id, token := r.store.Credentials()
+	if !safeID.MatchString(id) || token == "" {
+		return nil, errors.New("missing Node authorization for Git bootstrap")
+	}
+	relay, err := startBootstrapGitRelay(r.cfg.ControllerURL, "/api/v1/node/git-proxy/"+id+"/"+c.ID, "Bearer "+token)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	cleanup := func() { _ = os.RemoveAll(dir) }
-	switch credential.Type {
-	case "ssh_key":
-		key := filepath.Join(dir, "key")
-		if err := os.WriteFile(key, []byte(credential.Secret), 0600); err != nil {
-			cleanup()
-			return nil, nil, err
-		}
-		quoted := "'" + strings.ReplaceAll(filepath.ToSlash(key), "'", "'\\''") + "'"
-		env = append(env, "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "+quoted)
-	case "password", "api_key":
-		// Git for Windows also executes askpass through its bundled sh.
-		askpass := filepath.Join(dir, "askpass.sh")
-		script := "#!/bin/sh\ncase \"$1\" in *sername*) printf '%s\\n' \"$AIB_GIT_USERNAME\" ;; *) printf '%s\\n' \"$AIB_GIT_SECRET\" ;; esac\n"
-		if err := os.WriteFile(askpass, []byte(script), 0700); err != nil {
-			cleanup()
-			return nil, nil, err
-		}
-		username := credential.Username
-		if username == "" {
-			username = "git"
-		}
-		env = append(env, "GIT_ASKPASS="+filepath.ToSlash(askpass), "AIB_GIT_USERNAME="+username, "AIB_GIT_SECRET="+credential.Secret)
-	default:
-		cleanup()
-		return nil, nil, errors.New("unsupported Git credential type")
-	}
-	return env, cleanup, nil
+	pool.proxy = relay
+	pool.cleanups = append(pool.cleanups, relay.close)
+	return pool, nil
 }
 
 func validGitRemote(remote string) bool {
@@ -611,7 +621,10 @@ func (r *Runtime) ensureManagedPrimary(c Command) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	authPool := newGitAuthPool(creds)
+	authPool, err := r.bootstrapGitAuth(c, creds)
+	if err != nil {
+		return "", err
+	}
 	defer authPool.close()
 	ctx, cancel := context.WithTimeout(r.ctx, managedSyncTimeout(len(manifest.Subrepos)))
 	defer cancel()
@@ -673,7 +686,10 @@ func (r *Runtime) syncManaged(c Command) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	authPool := newGitAuthPool(creds)
+	authPool, err := r.bootstrapGitAuth(c, creds)
+	if err != nil {
+		return "", err
+	}
 	defer authPool.close()
 	ctx, cancel := context.WithTimeout(r.ctx, managedSyncTimeout(len(manifest.Subrepos)))
 	defer cancel()

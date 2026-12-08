@@ -108,6 +108,14 @@ func (r *Runtime) managedScriptRepo(ctx context.Context, in scriptLaunch, branch
 	}
 	authPool := newGitAuthPool(gitCredentialSet{Default: in.GitCredential, ByHost: normalizedByHost})
 	defer authPool.close()
+	if in.GitBootstrapProxy {
+		relay, err := startBootstrapGitRelay(in.RuntimeEndpoint, "/api/v1/runtime/script-git-proxy", "Bearer "+in.SessionToken)
+		if err != nil {
+			return "", "", nil, err
+		}
+		authPool.proxy = relay
+		authPool.cleanups = append(authPool.cleanups, relay.close)
+	}
 	root, err := r.gitDirectory(in.Cwd)
 	if err != nil {
 		return "", "", nil, err

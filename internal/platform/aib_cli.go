@@ -22,6 +22,8 @@ import (
 const aibHelp = `aib — AI Builder project runtime
 Usage:
   aib status [--format compact|json]
+  aib workspace info|diff [--format compact|json]
+  aib workspace fork --name NAME [--branch BRANCH] [--format compact|json]
   aib memory index [--project ID | --library ID | --global]
   aib memory tree [--project ID | --library ID | --global] [--root ID] [--depth N] [--tag TAG] [--headings]
   aib memory search --query TEXT [--project ID | --library ID | --global] [--subtree ID] [--expand-links 0|1]
@@ -93,6 +95,15 @@ type aibCredentials struct {
 	Cookie     string `json:"cookie,omitempty"`
 	CSRF       string `json:"csrf,omitempty"`
 }
+type aibHTTPError struct {
+	status        int
+	code, message string
+}
+
+func (e *aibHTTPError) Error() string {
+	return fmt.Sprintf("AI Builder HTTP %d %s: %s", e.status, e.code, e.message)
+}
+
 type aibClient struct {
 	credentials aibCredentials
 	http        *http.Client
@@ -112,13 +123,24 @@ func aibCredentialPath() (string, error) {
 	}
 	return filepath.Join(home, ".aib", "credentials.json"), nil
 }
+func injectedAIBCredentials() (aibCredentials, bool) {
+	endpoint := os.Getenv("AIB_RUNTIME_ENDPOINT")
+	if key := os.Getenv("AIB_RUNTIME_RELAY_KEY"); key != "" {
+		return aibCredentials{Endpoint: endpoint, Token: key}, true
+	}
+	if token := os.Getenv("AIB_SESSION_TOKEN"); token != "" {
+		return aibCredentials{Endpoint: endpoint, Token: token}, true
+	}
+	return aibCredentials{}, false
+}
+
 func loadAIBCredentials() (aibCredentials, error) {
 	var c aibCredentials
-	if token := os.Getenv("AIB_SESSION_TOKEN"); token != "" {
-		return aibCredentials{Endpoint: os.Getenv("AIB_RUNTIME_ENDPOINT"), Token: token}, nil
+	if injected, ok := injectedAIBCredentials(); ok {
+		return injected, nil
 	}
 	if os.Getenv("AIB_RUN_ID") != "" || os.Getenv("AIB_SCRIPT_RUN_ID") != "" || os.Getenv("AIB_SESSION_ID") != "" {
-		return c, errors.New("automated runtime is missing its injected AIB_SESSION_TOKEN")
+		return c, errors.New("automated runtime is missing its injected AI Builder credential")
 	}
 	p, err := aibCredentialPath()
 	if err != nil {
@@ -215,7 +237,7 @@ func (c *aibClient) openBody(ctx context.Context, method, path, contentType stri
 		if len(message) > 2048 {
 			message = message[:2048]
 		}
-		return nil, fmt.Errorf("AI Builder HTTP %d %s: %s", response.StatusCode, failure.Error.Code, message)
+		return nil, &aibHTTPError{response.StatusCode, failure.Error.Code, message}
 	}
 	return response, nil
 }
@@ -260,6 +282,12 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 	}
 	domain := args[0]
 	args = args[1:]
+	if domain == "workspace" {
+		return runAIBWorkspace(ctx, args, out)
+	}
+	if domain == "git-credential" {
+		return runAIBGitCredential(args, in)
+	}
 	action := ""
 	if domain == "memory" || domain == "session" || domain == "auth" || domain == "skill" || domain == "device" || domain == "file" || domain == "table" || domain == "script" || domain == "event" || domain == "message" {
 		if len(args) == 0 {

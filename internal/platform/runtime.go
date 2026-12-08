@@ -19,30 +19,32 @@ import (
 )
 
 type ownedSession struct {
-	catalogOpenID   string
-	observationMu   sync.Mutex
-	observationHash [32]byte
-	persistArchive  bool
-	archiveVendor   string
-	turnHadProgress bool
-	turnCtx         context.Context
-	turnCancel      context.CancelFunc
-	lastErrorEvent  string
-	processExited   bool
-	autoApprove     bool
-	adapter         Adapter
-	busy            bool
-	closed          bool
-	cancel          context.CancelFunc
-	caps            Capabilities
-	ready           bool
-	lastActive      time.Time
-	nativeSessionID string
-	ctx             context.Context
-	harnessID       string
-	cwd             string
-	projectID       string
-	catalogSnapshot catalogSnapshot
+	catalogOpenID      string
+	observationMu      sync.Mutex
+	observationHash    [32]byte
+	persistArchive     bool
+	archiveMode        string
+	workspaceGrounding string
+	archiveVendor      string
+	turnHadProgress    bool
+	turnCtx            context.Context
+	turnCancel         context.CancelFunc
+	lastErrorEvent     string
+	processExited      bool
+	autoApprove        bool
+	adapter            Adapter
+	busy               bool
+	closed             bool
+	cancel             context.CancelFunc
+	caps               Capabilities
+	ready              bool
+	lastActive         time.Time
+	nativeSessionID    string
+	ctx                context.Context
+	harnessID          string
+	cwd                string
+	projectID          string
+	catalogSnapshot    catalogSnapshot
 }
 type Runtime struct {
 	quotaGeneration     map[string]string
@@ -172,7 +174,7 @@ func (r *Runtime) machinePayload() map[string]any {
 		}
 		hs[i].Capabilities.Inspect = hs[i].Available
 	}
-	return map[string]any{"name": r.cfg.Name, "controllerUrl": r.cfg.ControllerURL, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": "1", "instanceId": r.instance, "capacity": settings.Capacity, "settingsVersion": settings.SettingsVersion, "machineSettings": true, "resources": collector.snapshot(), "roots": r.cfg.Roots, "harnesses": hs, "activeSessionIds": ids, "sessionConfig": true, "catalogProbe": true, "resourceSync": true, "accountSync": true, "workspaceProbe": true, "worktreeIfGit": true, "aibRuntime": true, "cloudSkills": true, "scriptExecution": true, "nodeStorage": true, "storage": r.storageReport()}
+	return map[string]any{"name": r.cfg.Name, "controllerUrl": r.cfg.ControllerURL, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": "1", "instanceId": r.instance, "capacity": settings.Capacity, "settingsVersion": settings.SettingsVersion, "machineSettings": true, "resources": collector.snapshot(), "roots": r.cfg.Roots, "harnesses": hs, "activeSessionIds": ids, "sessionConfig": true, "catalogProbe": true, "resourceSync": true, "accountSync": true, "workspaceProbe": true, "workspaceRuntime": true, "gitProxyRuntime": true, "worktreeIfGit": true, "aibRuntime": true, "cloudSkills": true, "scriptExecution": true, "nodeStorage": true, "storage": r.storageReport()}
 }
 func (r *Runtime) refreshProfile(profile HarnessConfig) {
 	found := r.probe([]HarnessConfig{profile})
@@ -311,21 +313,32 @@ func (r *Runtime) reclaimIdleSessions(now time.Time) error {
 	r.mu.Unlock()
 	var err error
 	for id, s := range expired {
-		closeErr, cleanupErr := r.hibernate(id, s)
+		closeErr, cleanupErr := r.hibernate(id, s, false)
 		err = errors.Join(err, closeErr, cleanupErr)
 	}
 	return err
 }
 
 // hibernate finishes cleanup after a session is removed under mu, with lifecycleMu held.
-func (r *Runtime) hibernate(id string, s *ownedSession) (closeErr, err error) {
-	if err := r.persistSessionArchive(id, s); err != nil {
-		r.mu.Lock()
-		s.closed = false
-		r.sessions[id] = s
-		r.mu.Unlock()
-		_ = r.emit(id, "notice", "平台会话归档失败，保留当前 Worker 会话以便重试。", map[string]any{"kind": "platform_archive_failed"})
-		return nil, err
+func (r *Runtime) hibernate(id string, s *ownedSession, allowArchiveFailure bool) (closeErr, err error) {
+	if archiveErr := r.persistSessionArchive(id, s); archiveErr != nil {
+		message := "平台会话归档失败，保留当前 Worker 会话以便重试。"
+		if allowArchiveFailure {
+			message = "平台会话归档失败。Worker 将继续回收，恢复时可能只能使用之前的归档。"
+			slog.Warn("worker reclaim proceeding after session archive failed", "sessionId", id)
+		} else {
+			r.mu.Lock()
+			s.closed = false
+			r.sessions[id] = s
+			r.mu.Unlock()
+		}
+		noticeErr := r.emit(id, "notice", message, map[string]any{"kind": "platform_archive_failed", "reclaimContinuing": allowArchiveFailure})
+		if !allowArchiveFailure {
+			return nil, errors.Join(archiveErr, noticeErr)
+		}
+		if noticeErr != nil {
+			r.fail(noticeErr)
+		}
 	}
 	s.cancel()
 	closeErr = s.adapter.Close()
@@ -374,7 +387,7 @@ func wait(ctx context.Context, d time.Duration) bool {
 func (r *Runtime) dispatch(c Command) error {
 	id, _ := r.store.Credentials()
 	validSession := safeID.MatchString(c.SessionID)
-	if c.Type == "script_start" || c.Type == "script_cancel" || c.Type == "repo_sync" || c.Type == "git_diff" || c.Type == "workspace_probe" || c.Type == "workspace_files" || c.Type == "inspect" || c.Type == "inspect_cancel" || c.Type == "harness_sync" || c.Type == "machine_settings" || c.Type == "account_sync" {
+	if c.Type == "script_start" || c.Type == "script_cancel" || c.Type == "repo_sync" || c.Type == "git_diff" || c.Type == "workspace_probe" || c.Type == "workspace_files" || c.Type == "inspect" || c.Type == "inspect_cancel" || c.Type == "harness_sync" || c.Type == "machine_settings" || c.Type == "account_sync" || workspaceCommand(c.Type) {
 		validSession = c.SessionID == ""
 	}
 	if c.MachineID != id || !safeID.MatchString(c.ID) || !validSession {
@@ -394,7 +407,9 @@ func (r *Runtime) dispatch(c Command) error {
 	}
 	r.mu.Lock()
 	queueKey := c.SessionID
-	if c.Type == "repo_sync" {
+	if workspaceCommand(c.Type) {
+		queueKey = "#workspaces"
+	} else if c.Type == "repo_sync" {
 		queueKey = "#repo-sync"
 	} else if c.Type == "git_diff" {
 		queueKey = "#git-diff"
@@ -431,6 +446,12 @@ func (r *Runtime) sessionWorker(queue <-chan Command) {
 		case <-r.ctx.Done():
 			return
 		case c := <-queue:
+			if workspaceCommand(c.Type) {
+				if err := r.store.Complete(c, r.runWorkspace(c)); err != nil {
+					r.fail(err)
+				}
+				continue
+			}
 			if c.Type == "repo_sync" || c.Type == "git_diff" {
 				result := map[string]any{}
 				var err error
@@ -633,7 +654,12 @@ func (r *Runtime) execute(c Command) error {
 		}
 		return nil
 	case "reclaim":
-		if err := payloadKeys(c.Payload); err != nil {
+		if raw, ok := c.Payload["allowArchiveFailure"]; ok {
+			if _, ok := raw.(bool); !ok {
+				return errors.New("allowArchiveFailure must be boolean")
+			}
+		}
+		if err := payloadKeys(c.Payload, "allowArchiveFailure"); err != nil {
 			return err
 		}
 		r.lifecycleMu.Lock()
@@ -651,7 +677,7 @@ func (r *Runtime) execute(c Command) error {
 		s.closed = true
 		delete(r.sessions, c.SessionID)
 		r.mu.Unlock()
-		closeErr, err := r.hibernate(c.SessionID, s)
+		closeErr, err := r.hibernate(c.SessionID, s, boolValue(c.Payload, "allowArchiveFailure"))
 		return errors.Join(closeErr, err)
 	case "interrupt":
 		if err := payloadKeys(c.Payload); err != nil {
@@ -754,7 +780,7 @@ func payloadKeys(p map[string]any, allowed ...string) error {
 func (r *Runtime) open(c Command) error { return r.openWithConfig(c, nil) }
 
 func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error {
-	if err := payloadKeys(c.Payload, "harnessId", "cwd", "title", "resumeSessionId", "suppressReplay", "projectId", "scopeCwd", "modelId", "configOptions", "runtimeEndpoint", "sessionToken", "worktree", "worktreeIfGit", "locationMode", "repoManifest", "gitCredential", "gitCredentials", "uncommittedPatch", "autoApprove", "resetAutoApprove", "persistArchive", "restoreArchive", "archiveWorktreeSource"); err != nil {
+	if err := payloadKeys(c.Payload, "harnessId", "cwd", "title", "resumeSessionId", "suppressReplay", "projectId", "scopeCwd", "modelId", "configOptions", "runtimeEndpoint", "sessionToken", "worktree", "worktreeIfGit", "locationMode", "repoManifest", "gitCredential", "gitCredentials", "gitBootstrapProxy", "gitProxyHosts", "uncommittedPatch", "autoApprove", "resetAutoApprove", "persistArchive", "restoreArchive", "restoreNativeOnly", "archiveWorktreeSource", "archiveMode", "workspace"); err != nil {
 		return err
 	}
 	if value, ok := c.Payload["autoApprove"]; ok {
@@ -772,12 +798,23 @@ func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error
 			return errors.New("suppressReplay must be a boolean")
 		}
 	}
-	for _, key := range []string{"persistArchive", "restoreArchive", "worktreeIfGit"} {
+	for _, key := range []string{"persistArchive", "restoreArchive", "restoreNativeOnly", "worktreeIfGit"} {
 		if value, exists := c.Payload[key]; exists {
 			if _, ok := value.(bool); !ok {
 				return errors.New(key + " must be a boolean")
 			}
 		}
+	}
+	archiveMode := stringValue(c.Payload, "archiveMode")
+	restoreMode := archiveMode
+	if boolValue(c.Payload, "restoreNativeOnly") {
+		if !boolValue(c.Payload, "restoreArchive") || c.Payload["workspace"] == nil || boolValue(c.Payload, "worktree") {
+			return errors.New("restoreNativeOnly requires a shared workspace archive restore")
+		}
+		restoreMode = "native_only"
+	}
+	if raw, ok := c.Payload["archiveMode"]; ok && (raw != "native_only" || !boolValue(c.Payload, "persistArchive")) {
+		return errors.New("invalid archiveMode")
 	}
 	suppressReplay := boolValue(c.Payload, "suppressReplay")
 	if value, ok := c.Payload["worktree"]; ok {
@@ -785,7 +822,7 @@ func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error
 			return errors.New("worktree must be a boolean")
 		}
 	}
-	if boolValue(c.Payload, "restoreArchive") && boolValue(c.Payload, "worktree") {
+	if boolValue(c.Payload, "restoreArchive") && restoreMode != "native_only" && boolValue(c.Payload, "worktree") {
 		if err := r.prepareArchiveWorktree(c); err != nil {
 			return err
 		}
@@ -810,7 +847,7 @@ func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error
 			return errors.New("uncommittedPatch requires a new worktree session")
 		}
 	}
-	if boolValue(c.Payload, "restoreArchive") {
+	if boolValue(c.Payload, "restoreArchive") && restoreMode != "native_only" {
 		if err := r.prepareArchiveDirectory(stringValue(c.Payload, "cwd")); err != nil {
 			return err
 		}
@@ -880,7 +917,7 @@ func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error
 		restoreCtx, restoreCancel := context.WithTimeout(r.ctx, 15*time.Second)
 		raw, restoreErr := r.client.sessionArchive(restoreCtx, c.SessionID, nil)
 		if restoreErr == nil {
-			resume, restoreErr = restoreSessionArchive(restoreCtx, raw, cwd, accountVendor(profile), resume)
+			resume, restoreErr = restoreSessionArchiveMode(restoreCtx, raw, cwd, accountVendor(profile), resume, restoreMode)
 		}
 		restoreCancel()
 		if restoreErr != nil {
@@ -916,8 +953,12 @@ func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error
 			}
 		}
 	}
+	grounding, err := r.configureWorkspaceProfile(&profile, c, cwd)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(r.ctx)
-	s := &ownedSession{catalogOpenID: c.ID, persistArchive: boolValue(c.Payload, "persistArchive"), archiveVendor: accountVendor(profile), autoApprove: boolValue(c.Payload, "autoApprove"), cancel: cancel, ctx: ctx, harnessID: profile.ID, cwd: cwd, projectID: projectID, catalogSnapshot: r.catalogSnapshot(profile)}
+	s := &ownedSession{workspaceGrounding: grounding, archiveMode: archiveMode, catalogOpenID: c.ID, persistArchive: boolValue(c.Payload, "persistArchive"), archiveVendor: accountVendor(profile), autoApprove: boolValue(c.Payload, "autoApprove"), cancel: cancel, ctx: ctx, harnessID: profile.ID, cwd: cwd, projectID: projectID, catalogSnapshot: r.catalogSnapshot(profile)}
 	r.lifecycleMu.Lock()
 	r.mu.Lock()
 	if _, ok := r.sessions[c.SessionID]; ok {
@@ -947,7 +988,7 @@ func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error
 	r.mu.Unlock()
 	if evicted != nil {
 		var closeErr error
-		closeErr, err = r.hibernate(evictedID, evicted)
+		closeErr, err = r.hibernate(evictedID, evicted, false)
 		if closeErr != nil {
 			slog.Warn("evicted session close failed", "sessionId", evictedID, "error", closeErr)
 		}
@@ -1205,6 +1246,9 @@ func (r *Runtime) beginPromptWithConfig(c Command, confirmed *NativeConfigResult
 		return nil, finish(err)
 	}
 	promptText := formatCloudSkillsPrompt(text, stagedSkills)
+	if s.workspaceGrounding != "" {
+		promptText = s.workspaceGrounding + "\n\n" + promptText
+	}
 	if !boolValue(c.Payload, "controllerMessage") {
 		var data map[string]any
 		if len(attachments) > 0 {
@@ -1237,6 +1281,9 @@ func (r *Runtime) beginPromptWithConfig(c Command, confirmed *NativeConfigResult
 		}
 	} else {
 		future, err = s.adapter.StartPrompt(s.ctx, promptText)
+	}
+	if err == nil {
+		s.workspaceGrounding = ""
 	}
 	recordFallback := func() bool {
 		if r.reportModelFallback(c.SessionID, s, confirmed) {

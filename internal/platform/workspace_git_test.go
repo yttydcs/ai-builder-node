@@ -265,7 +265,7 @@ func TestM3GitDiffBoundAndNonRepoAndPaths(t *testing.T) {
 	}
 }
 
-func TestM3CLIWorktreeSyncUncommittedAndCredentialAskpass(t *testing.T) {
+func TestM3CLIWorktreeSyncUncommitted(t *testing.T) {
 	m3Home(t)
 	root, _ := canonicalDirectory(t.TempDir())
 	m3Repo(t, root)
@@ -287,43 +287,6 @@ func TestM3CLIWorktreeSyncUncommittedAndCredentialAskpass(t *testing.T) {
 	}
 	if body["worktree"] != true || !strings.Contains(body["uncommittedPatch"].(string), "+CLI patch") {
 		t.Fatal(body)
-	}
-	seen := false
-	auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user, password, ok := r.BasicAuth()
-		if ok && user == "fixture" && password == "private-secret" {
-			seen = true
-			w.WriteHeader(404)
-			return
-		}
-		w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
-		w.WriteHeader(401)
-	}))
-	defer auth.Close()
-	env, cleanup, err := gitAuth(gitCredential{Type: "password", Username: "fixture", Secret: "private-secret"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var script string
-	for _, e := range env {
-		if p, ok := strings.CutPrefix(e, "GIT_ASKPASS="); ok {
-			script = p
-		}
-	}
-	_, err = runGit(context.Background(), root, env, nil, "ls-remote", auth.URL+"/repo.git")
-	if err == nil || strings.Contains(err.Error(), "private-secret") || !seen {
-		t.Fatal("askpass was not used safely", err, seen)
-	}
-	raw, _ := os.ReadFile(script)
-	if bytes.Contains(raw, []byte("private-secret")) {
-		t.Fatal("secret in askpass script")
-	}
-	cleanup()
-	if _, err := os.Stat(script); !os.IsNotExist(err) {
-		t.Fatal("askpass retained", err)
-	}
-	if os.Getenv("AIB_GIT_SECRET") != "" {
-		t.Fatal("Git credential leaked into parent environment")
 	}
 }
 

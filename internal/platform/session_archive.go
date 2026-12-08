@@ -36,11 +36,14 @@ type archiveFile struct {
 	data []byte
 	mode os.FileMode
 }
-type archiveLimitWriter struct{ out *bytes.Buffer }
+type archiveLimitWriter struct {
+	out   *bytes.Buffer
+	limit int
+}
 
 func (w archiveLimitWriter) Write(p []byte) (int, error) {
-	if w.out.Len()+len(p) > maxSessionArchive {
-		return 0, errors.New("compressed session archive exceeds 32 MiB")
+	if w.out.Len()+len(p) > w.limit {
+		return 0, fmt.Errorf("compressed session archive exceeds %d bytes", w.limit)
 	}
 	return w.out.Write(p)
 }
@@ -81,7 +84,7 @@ func archiveGitArgs(cwd string, args ...string) []string {
 func archiveGit(ctx context.Context, cwd string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", archiveGitArgs(cwd, args...)...)
 	var output bytes.Buffer
-	cmd.Stdout = archiveLimitWriter{&output}
+	cmd.Stdout = archiveLimitWriter{out: &output, limit: maxSessionArchive}
 	var diagnostic bytes.Buffer
 	cmd.Stderr = &diagnostic
 	if err := cmd.Run(); err != nil {
@@ -96,8 +99,16 @@ func archiveGit(ctx context.Context, cwd string, args ...string) ([]byte, error)
 	return output.Bytes(), nil
 }
 func packSessionArchive(ctx context.Context, cwd, vendor, nativeID string) ([]byte, error) {
+	return packSessionArchiveMode(ctx, cwd, vendor, nativeID, "")
+}
+
+func packSessionArchiveMode(ctx context.Context, cwd, vendor, nativeID, mode string, roots ...string) ([]byte, error) {
 	var compressed bytes.Buffer
-	gz := gzip.NewWriter(archiveLimitWriter{&compressed})
+	limit := maxSessionArchive
+	if mode == "native_only" {
+		limit = (1 << 20) - 1
+	}
+	gz := gzip.NewWriter(archiveLimitWriter{out: &compressed, limit: limit})
 	tw := tar.NewWriter(gz)
 	total, count := int64(0), 0
 	add := func(name string, data []byte, mode os.FileMode) error {
@@ -119,102 +130,8 @@ func packSessionArchive(ctx context.Context, cwd, vendor, nativeID string) ([]by
 	if err := add("session/meta.json", meta, 0600); err != nil {
 		return nil, err
 	}
-	head, gitErr := archiveGit(ctx, cwd, "rev-parse", "--verify", "HEAD")
-	var paths []string
-	workspaceBytes := int64(0)
-	if gitErr == nil {
-		head = bytes.TrimSpace(head)
-		branch, branchErr := archiveGit(ctx, cwd, "symbolic-ref", "-q", "--short", "HEAD")
-		if branchErr != nil {
-			var exit *exec.ExitError
-			if !errors.As(branchErr, &exit) || exit.ExitCode() != 1 {
-				return nil, branchErr
-			}
-		}
-		bundle, err := createArchiveGitBundle(ctx, cwd, maxArchiveGitBundle)
-		if err != nil {
-			return nil, err
-		}
-		if err := add("workspace/repo.bundle", bundle, 0600); err != nil {
-			return nil, err
-		}
-		meta, _ := json.Marshal(workspaceArchiveMeta{HeadCommit: string(head), Branch: strings.TrimSpace(string(branch))})
-		if err := add("workspace/meta.json", meta, 0600); err != nil {
-			return nil, err
-		}
-		patch, err := archiveGit(ctx, cwd, "diff", "--binary", "HEAD")
-		if err != nil {
-			return nil, err
-		}
-		if err := add("workspace/git.patch", patch, 0600); err != nil {
-			return nil, err
-		}
-		raw, err := archiveGit(ctx, cwd, "ls-files", "--others", "--exclude-standard", "-z")
-		if err != nil {
-			return nil, err
-		}
-		for _, name := range strings.Split(string(raw), "\x00") {
-			if name != "" {
-				paths = append(paths, name)
-			}
-		}
-	} else {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if _, statErr := os.Lstat(filepath.Join(cwd, ".git")); statErr == nil {
-			if _, dirErr := archiveGit(ctx, cwd, "rev-parse", "--git-dir"); dirErr != nil {
-				return nil, gitErr
-			}
-		}
-		err := filepath.WalkDir(cwd, func(file string, entry os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if entry.IsDir() {
-				if file != cwd && skipWorkspaceDirectory(entry.Name()) {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			relative, err := filepath.Rel(cwd, file)
-			if err != nil {
-				return err
-			}
-			paths = append(paths, relative)
-			if len(paths) > 10000 {
-				return errors.New("workspace archive has too many files")
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, relative := range paths {
-		if !safeArchiveRelative(filepath.ToSlash(relative)) {
-			return nil, errors.New("unsafe workspace archive path")
-		}
-		file := filepath.Join(cwd, relative)
-		info, err := os.Lstat(file)
-		if err != nil {
-			return nil, err
-		}
-		if !info.Mode().IsRegular() {
-			return nil, errors.New("workspace archive cannot include links or special files")
-		}
-		workspaceBytes += info.Size()
-		if workspaceBytes > 16<<20 {
-			return nil, errors.New("workspace files exceed 16 MiB archive budget")
-		}
-		data, err := os.ReadFile(file)
-		if err != nil {
-			return nil, err
-		}
-		if err := add("workspace/files/"+filepath.ToSlash(relative), data, info.Mode()); err != nil {
+	if mode != "native_only" {
+		if err := packArchiveWorkspace(ctx, cwd, add, roots...); err != nil {
 			return nil, err
 		}
 	}
@@ -278,7 +195,7 @@ func packSessionArchive(ctx context.Context, cwd, vendor, nativeID string) ([]by
 	return compressed.Bytes(), nil
 }
 func safeArchiveRelative(name string) bool {
-	return name != "" && len(name) <= 4096 && !strings.ContainsAny(name, "\\:\x00") && !path.IsAbs(name) && path.Clean(name) == name && name != "." && name != ".." && !strings.HasPrefix(name, "../")
+	return name != "" && len(name) <= 4096 && !strings.ContainsAny(name, "\\:\x00") && !path.IsAbs(name) && path.Clean(name) == name && name != "." && filepath.IsLocal(filepath.FromSlash(name))
 }
 func decodeSessionArchive(raw []byte) (map[string]archiveFile, nativeArchiveMeta, error) {
 	var meta nativeArchiveMeta
@@ -332,7 +249,7 @@ func decodeSessionArchive(raw []byte) (map[string]archiveFile, nativeArchiveMeta
 		return nil, meta, errors.New("invalid native session archive metadata")
 	}
 	for name := range files {
-		if name != "session/meta.json" && name != "workspace/meta.json" && name != "workspace/git.patch" && name != "workspace/repo.bundle" && !strings.HasPrefix(name, "workspace/files/") && !strings.HasPrefix(name, "native/") {
+		if name != "session/meta.json" && name != "workspace/meta.json" && name != "workspace/git.patch" && name != "workspace/repo.bundle" && name != "workspace/repos.json" && !strings.HasPrefix(name, "workspace/repos/") && !strings.HasPrefix(name, "workspace/files/") && !strings.HasPrefix(name, "native/") {
 			return nil, meta, errors.New("archive has an unknown entry namespace")
 		}
 	}
@@ -347,6 +264,9 @@ func writeArchiveFile(root, relative string, file archiveFile) error {
 		return errors.New("invalid archive destination")
 	}
 	target := filepath.Join(root, filepath.FromSlash(relative))
+	if err := syncCheckPath(target); err != nil {
+		return err
+	}
 	for dir := filepath.Dir(target); ; dir = filepath.Dir(dir) {
 		info, err := os.Lstat(dir)
 		if err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
@@ -392,6 +312,10 @@ func writeArchiveFile(root, relative string, file archiveFile) error {
 var archiveCommit = regexp.MustCompile(`^[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?$`)
 
 func restoreSessionArchive(ctx context.Context, raw []byte, cwd, vendor, resume string) (string, error) {
+	return restoreSessionArchiveMode(ctx, raw, cwd, vendor, resume, "")
+}
+
+func restoreSessionArchiveMode(ctx context.Context, raw []byte, cwd, vendor, resume, mode string) (string, error) {
 	files, meta, err := decodeSessionArchive(raw)
 	if err != nil {
 		return "", err
@@ -399,57 +323,9 @@ func restoreSessionArchive(ctx context.Context, raw []byte, cwd, vendor, resume 
 	if meta.Vendor != vendor || resume != "" && meta.NativeID != resume {
 		return "", errors.New("archive belongs to a different native session or provider")
 	}
-	if err := os.MkdirAll(cwd, 0755); err != nil {
-		return "", err
-	}
-	var workspace workspaceArchiveMeta
-	if entry, ok := files["workspace/meta.json"]; ok {
-		if json.Unmarshal(entry.data, &workspace) != nil || workspace.HeadCommit != "" && !archiveCommit.MatchString(workspace.HeadCommit) {
-			return "", errors.New("invalid archived Git commit")
-		}
-	}
-	if bundle, ok := files["workspace/repo.bundle"]; ok {
-		if workspace.HeadCommit == "" {
-			return "", errors.New("Git bundle requires an archived HEAD commit")
-		}
-		if err := restoreArchiveGitBundle(ctx, cwd, bundle.data, workspace.HeadCommit); err != nil {
+	if mode != "native_only" {
+		if err := restoreWorkspaceArchiveFiles(ctx, cwd, files); err != nil {
 			return "", err
-		}
-	}
-	if workspace.Branch != "" {
-		if !boundedArchiveIdentity(workspace.Branch) || strings.HasPrefix(workspace.Branch, "-") {
-			return "", errors.New("invalid archived Git branch")
-		}
-		if _, err := archiveGit(ctx, cwd, "check-ref-format", "refs/heads/"+workspace.Branch); err != nil {
-			return "", errors.New("invalid archived Git branch")
-		}
-	}
-	if workspace.HeadCommit != "" {
-		if _, err := archiveGit(ctx, cwd, "rev-parse", "--git-dir"); err == nil {
-			checkout := []string{"checkout", "--detach", workspace.HeadCommit}
-			if workspace.Branch != "" {
-				checkout = []string{"checkout", "-B", workspace.Branch, workspace.HeadCommit}
-			}
-			if _, err := archiveGit(ctx, cwd, checkout...); err != nil {
-				return "", err
-			}
-			if patch, ok := files["workspace/git.patch"]; ok && len(patch.data) > 0 {
-				apply := func(options ...string) error {
-					args := archiveGitArgs(cwd, append([]string{"apply", "--binary", "--whitespace=nowarn"}, options...)...)
-					cmd := exec.CommandContext(ctx, "git", append(args, "-")...)
-					cmd.Stdin = bytes.NewReader(patch.data)
-					return cmd.Run()
-				}
-				if err := apply("--check"); err == nil {
-					if err := apply(); err != nil {
-						return "", fmt.Errorf("restore archived Git patch: %w", err)
-					}
-				} else if apply("--reverse", "--check") != nil {
-					return "", errors.New("archived Git patch conflicts with existing workspace changes")
-				}
-			}
-		} else {
-			return "", errors.New("archive contains a Git patch; clone the configured repository before restoring it")
 		}
 	}
 	nativeRoot, err := nativeArchiveRoot(vendor)
@@ -458,11 +334,7 @@ func restoreSessionArchive(ctx context.Context, raw []byte, cwd, vendor, resume 
 	}
 	restoredResume := resume
 	for name, file := range files {
-		if strings.HasPrefix(name, "workspace/files/") {
-			if err := writeArchiveFile(cwd, strings.TrimPrefix(name, "workspace/files/"), file); err != nil {
-				return "", err
-			}
-		} else if strings.HasPrefix(name, "native/") {
+		if strings.HasPrefix(name, "native/") {
 			if nativeRoot == "" {
 				return "", errors.New("provider does not support native file archives")
 			}
@@ -476,6 +348,51 @@ func restoreSessionArchive(ctx context.Context, raw []byte, cwd, vendor, resume 
 		}
 	}
 	return restoredResume, nil
+}
+
+func restoreWorkspaceArchiveFiles(ctx context.Context, cwd string, files map[string]archiveFile) error {
+	if err := syncCheckPath(cwd); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(cwd, 0755); err != nil {
+		return err
+	}
+	if err := restoreArchiveWorkspace(ctx, cwd, files); err != nil {
+		return err
+	}
+	for name, file := range files {
+		if rel, ok := strings.CutPrefix(name, "workspace/files/"); ok {
+			if err := writeArchiveFile(cwd, rel, file); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Client) workspaceArchive(ctx context.Context, command string) ([]byte, error) {
+	if !safeID.MatchString(command) {
+		return nil, errors.New("invalid workspace archive command identity")
+	}
+	id, token := c.store.Credentials()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/machines/"+id+"/workspace-commands/"+command+"/archive", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	response, err := c.http.Do(req)
+	if err != nil {
+		return nil, errors.New("workspace archive transport failed")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "application/gzip" {
+		return nil, &ControllerError{Status: response.StatusCode, Code: "WORKSPACE_ARCHIVE_FAILED", Message: "controller did not return the workspace archive"}
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, maxSessionArchive+1))
+	if err != nil || len(raw) > maxSessionArchive {
+		return nil, errors.New("workspace archive response exceeds limit or could not be read")
+	}
+	return raw, nil
 }
 func (c *Client) sessionArchive(ctx context.Context, session string, body []byte) ([]byte, error) {
 	if !safeID.MatchString(session) {
@@ -516,7 +433,7 @@ func (r *Runtime) persistSessionArchive(id string, s *ownedSession) error {
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, 15*time.Second)
 	defer cancel()
-	raw, err := packSessionArchive(ctx, s.cwd, s.archiveVendor, s.nativeSessionID)
+	raw, err := packSessionArchiveMode(ctx, s.cwd, s.archiveVendor, s.nativeSessionID, s.archiveMode, r.cfg.Roots...)
 	if err == nil {
 		_, err = r.client.sessionArchive(ctx, id, raw)
 	}
@@ -647,6 +564,60 @@ func restoreArchiveGitBundle(ctx context.Context, cwd string, raw []byte, head s
 	}
 	if _, err := archiveGit(ctx, cwd, "fetch", "--no-tags", name, head); err != nil {
 		return err
+	}
+	return nil
+}
+
+func restoreArchiveRepo(ctx context.Context, cwd, prefix string, files map[string]archiveFile) error {
+	var workspace workspaceArchiveMeta
+	if entry, ok := files[prefix+"meta.json"]; ok {
+		if json.Unmarshal(entry.data, &workspace) != nil || workspace.HeadCommit != "" && !archiveCommit.MatchString(workspace.HeadCommit) {
+			return errors.New("invalid archived Git commit")
+		}
+	}
+	if bundle, ok := files[prefix+"repo.bundle"]; ok {
+		if workspace.HeadCommit == "" {
+			return errors.New("Git bundle requires an archived HEAD commit")
+		}
+		if err := restoreArchiveGitBundle(ctx, cwd, bundle.data, workspace.HeadCommit); err != nil {
+			return err
+		}
+	}
+	if workspace.Branch != "" {
+		if !boundedArchiveIdentity(workspace.Branch) || strings.HasPrefix(workspace.Branch, "-") {
+			return errors.New("invalid archived Git branch")
+		}
+		if _, err := archiveGit(ctx, cwd, "check-ref-format", "refs/heads/"+workspace.Branch); err != nil {
+			return errors.New("invalid archived Git branch")
+		}
+	}
+	if workspace.HeadCommit != "" {
+		if _, err := archiveGit(ctx, cwd, "rev-parse", "--git-dir"); err == nil {
+			checkout := []string{"checkout", "--detach", workspace.HeadCommit}
+			if workspace.Branch != "" {
+				checkout = []string{"checkout", "-B", workspace.Branch, workspace.HeadCommit}
+			}
+			if _, err := archiveGit(ctx, cwd, checkout...); err != nil {
+				return err
+			}
+			if patch, ok := files[prefix+"git.patch"]; ok && len(patch.data) > 0 {
+				apply := func(options ...string) error {
+					args := archiveGitArgs(cwd, append([]string{"apply", "--binary", "--whitespace=nowarn"}, options...)...)
+					cmd := exec.CommandContext(ctx, "git", append(args, "-")...)
+					cmd.Stdin = bytes.NewReader(patch.data)
+					return cmd.Run()
+				}
+				if err := apply("--check"); err == nil {
+					if err := apply(); err != nil {
+						return fmt.Errorf("restore archived Git patch: %w", err)
+					}
+				} else if apply("--reverse", "--check") != nil {
+					return errors.New("archived Git patch conflicts with existing workspace changes")
+				}
+			}
+		} else {
+			return errors.New("archive contains a Git patch; clone the configured repository before restoring it")
+		}
 	}
 	return nil
 }

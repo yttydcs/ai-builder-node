@@ -302,11 +302,11 @@ func TestAIBWireEnvironmentPeer(t *testing.T) {
 		return
 	}
 	values := map[string]string{}
-	for _, key := range []string{"AIB_CLI_PATH", "AIB_RUNTIME_ENDPOINT", "AIB_SESSION_TOKEN", "AIB_SESSION_ID", "AIB_PROJECT_ID", "AIB_SKILL_CACHE_DIR", "PATH"} {
+	for _, key := range []string{"AIB_CLI_PATH", "AIB_RUNTIME_ENDPOINT", "AIB_SESSION_TOKEN", "AIB_RUNTIME_RELAY_KEY", "AIB_SESSION_ID", "AIB_PROJECT_ID", "AIB_SKILL_CACHE_DIR", "PATH"} {
 		values[key] = os.Getenv(key)
 	}
 	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"environment": values})
-	fmt.Fprintln(os.Stderr, os.Getenv("AIB_SESSION_TOKEN"))
+	fmt.Fprintln(os.Stderr, os.Getenv("AIB_RUNTIME_RELAY_KEY"))
 	_, _ = io.Copy(io.Discard, os.Stdin)
 	os.Exit(0)
 }
@@ -328,10 +328,12 @@ func TestAIBRuntimeEnvironmentInjectionAndSecretMask(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer w.Close()
+	var key string
 	select {
 	case event := <-got:
 		values := event["environment"].(map[string]any)
-		if values["AIB_SESSION_TOKEN"] != token || values["AIB_SESSION_ID"] != "session_env" || values["AIB_PROJECT_ID"] != "project_env" || values["AIB_CLI_PATH"] != r.aibPath || values["AIB_SKILL_CACHE_DIR"] != cloudSkillStoragePath(r.store.path) || !strings.HasPrefix(values["PATH"].(string), filepath.Dir(r.aibPath)+string(os.PathListSeparator)) {
+		key = values["AIB_RUNTIME_RELAY_KEY"].(string)
+		if values["AIB_SESSION_TOKEN"] != "" || key == "" || key == token || values["AIB_SESSION_ID"] != "session_env" || values["AIB_PROJECT_ID"] != "project_env" || values["AIB_CLI_PATH"] != r.aibPath || values["AIB_SKILL_CACHE_DIR"] != cloudSkillStoragePath(r.store.path) || !strings.HasPrefix(values["PATH"].(string), filepath.Dir(r.aibPath)+string(os.PathListSeparator)) {
 			t.Fatal("runtime environment injection failed")
 		}
 	case <-time.After(3 * time.Second):
@@ -340,14 +342,14 @@ func TestAIBRuntimeEnvironmentInjectionAndSecretMask(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		w.diagnosticMu.Lock()
-		present := strings.Contains(w.diagnostic, token)
+		present := strings.Contains(w.diagnostic, key)
 		w.diagnosticMu.Unlock()
 		if present {
 			break
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if strings.Contains(w.diagnosticError(fmt.Errorf("fixture error")).Error(), token) {
+	if strings.Contains(w.diagnosticError(fmt.Errorf("fixture error")).Error(), key) {
 		t.Fatal("runtime token leaked from diagnostic")
 	}
 }

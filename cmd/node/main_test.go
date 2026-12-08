@@ -17,14 +17,23 @@ func TestAIBExecutableAndSubcommandModes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		type output struct {
+			raw []byte
+			err error
+		}
+		done := make(chan output, 1)
+		go func() {
+			raw, err := io.ReadAll(read)
+			done <- output{raw, err}
+		}()
 		os.Args, os.Stdout = args, write
 		err = run()
 		write.Close()
-		raw, readErr := io.ReadAll(read)
+		out := <-done
 		read.Close()
 		os.Stdout = originalOut
-		if err != nil || readErr != nil || !strings.Contains(string(raw), "aib session send") {
-			t.Fatal(args, err, readErr, string(raw))
+		if err != nil || out.err != nil || !strings.Contains(string(out.raw), "aib session send") || !strings.Contains(string(out.raw), "aib workspace") {
+			t.Fatal(args, err, out.err, string(out.raw))
 		}
 	}
 }

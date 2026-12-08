@@ -120,6 +120,17 @@ func (r *Runtime) workspaceFiles(c Command) (WorkspaceFiles, error) {
 			entries[parent] = true
 		}
 	}
+	// Git can report many sibling files. Resolve each containing directory once
+	// while still inspecting the final entry without following links.
+	checkedDirectory := map[string]bool{cwd: true}
+	withinWorkspace := func(dir string) bool {
+		if contained, checked := checkedDirectory[dir]; checked {
+			return contained
+		}
+		contained := probePath([]string{cwd}, dir)
+		checkedDirectory[dir] = contained
+		return contained
+	}
 	listGit := func(dir string) (bool, error) {
 		isGit, err := probeRepository(roots, dir)
 		if err != nil || !isGit {
@@ -145,7 +156,7 @@ func (r *Runtime) workspaceFiles(c Command) (WorkspaceFiles, error) {
 			if err != nil {
 				return false, err
 			}
-			if info.Mode()&os.ModeSymlink != 0 || !probePath([]string{cwd}, path) {
+			if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !withinWorkspace(filepath.Dir(path)) || info.IsDir() && !withinWorkspace(path) {
 				continue
 			}
 			fullRel, err := filepath.Rel(cwd, path)

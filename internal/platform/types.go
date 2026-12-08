@@ -12,6 +12,7 @@ type Capabilities struct {
 }
 
 type HarnessConfig struct {
+	gitRelay              *runtimeGitRelay
 	runtimeEnv            map[string]string
 	accountEnv            func() (map[string]string, error)
 	ID                    string   `json:"id"`

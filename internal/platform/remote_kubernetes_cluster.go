@@ -3,9 +3,12 @@ package platform
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -97,8 +100,11 @@ func validateClusterPod(p *RemoteClusterPodSpec, ensure bool) error {
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" || u.Scheme != "http" && u.Scheme != "https" || len(p.Image) == 0 || len(p.Image) > 512 || strings.ContainsAny(p.Image, "\x00\r\n\t ") || !strings.HasPrefix(p.EnrollmentToken, "enroll_") || len(p.EnrollmentToken) > 128 {
 		return remoteInvalid("cluster worker image, controller URL or enrollment")
 	}
-	if p.ImagePullPolicy != "Always" && p.ImagePullPolicy != "IfNotPresent" && p.ImagePullPolicy != "Never" || p.WorkspaceStorage != "platform" && p.WorkspaceStorage != "pvc" || p.WorkspaceStorage == "pvc" && (p.StorageSizeGiB < 1 || p.StorageSizeGiB > 1024) || p.StorageClassName != "" && len(validation.IsDNS1123Subdomain(p.StorageClassName)) != 0 {
+	if p.ImagePullPolicy != "Always" && p.ImagePullPolicy != "IfNotPresent" && p.ImagePullPolicy != "Never" || p.WorkspaceStorage != "platform" && p.WorkspaceStorage != "pvc" || p.WorkspaceStorage == "pvc" && (p.StorageSizeGiB < 0 || p.StorageSizeGiB > 1024 || p.ExistingPVCName == "" && p.StorageSizeGiB == 0) || p.StorageClassName != "" && len(validation.IsDNS1123Subdomain(p.StorageClassName)) != 0 {
 		return remoteInvalid("cluster worker storage or image policy")
+	}
+	if p.WorkspaceStorageAccessMode != "" && p.WorkspaceStorageAccessMode != "rwo" && p.WorkspaceStorageAccessMode != "rwx" || p.ExistingPVCName != "" && len(validation.IsDNS1123Subdomain(p.ExistingPVCName)) != 0 || p.WorkspaceStorage != "pvc" && (p.WorkspaceStorageAccessMode != "" || p.ExistingPVCName != "") {
+		return remoteInvalid("cluster PVC name or access mode")
 	}
 	return validateClusterEnv(p.Env)
 }
@@ -202,26 +208,50 @@ func runKubernetesClusterOperation(ctx context.Context, r RemoteRequest) (json.R
 			return nil, kubeError(err, true)
 		}
 	}
+	var affinity *corev1.Affinity
+	podLabels := clusterPodLabels(p)
 	workspace := corev1.Volume{Name: "workspace", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
 	if p.WorkspaceStorage == "pvc" {
 		name := "aib-ws-" + strings.ReplaceAll(p.ClusterMachineID, "_", "-")
+		external := p.ExistingPVCName != ""
+		if external {
+			name = p.ExistingPVCName
+		}
+		mode := corev1.ReadWriteOnce
+		if p.WorkspaceStorageAccessMode == "rwx" || p.WorkspaceStorageAccessMode == "" && p.SharedWorkspace {
+			mode = corev1.ReadWriteMany
+		}
 		claim, err := k.core.PersistentVolumeClaims(p.Namespace).Get(ctx, name, metav1.GetOptions{})
+		if external && apierrors.IsNotFound(err) {
+			return nil, remoteError("PVC_NOT_FOUND", "The specified existing workspace PVC does not exist")
+		}
 		if apierrors.IsNotFound(err) {
-			mode := corev1.ReadWriteOnce
-			if p.SharedWorkspace {
-				mode = corev1.ReadWriteMany
-			}
 			claim = &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"app.kubernetes.io/managed-by": "ai-builder", "aib.io/cluster-machine-id": p.ClusterMachineID}}, Spec: corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{mode}, Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: *resource.NewQuantity(int64(p.StorageSizeGiB)<<30, resource.BinarySI)}}}}
 			if p.StorageClassName != "" {
 				claim.Spec.StorageClassName = &p.StorageClassName
 			}
 			claim, err = k.core.PersistentVolumeClaims(p.Namespace).Create(ctx, claim, metav1.CreateOptions{})
+			if apierrors.IsAlreadyExists(err) {
+				claim, err = k.core.PersistentVolumeClaims(p.Namespace).Get(ctx, name, metav1.GetOptions{})
+			}
 		}
 		if err != nil {
 			return nil, kubeError(err, true)
 		}
-		if claim.Labels["aib.io/cluster-machine-id"] != p.ClusterMachineID || claim.Labels["app.kubernetes.io/managed-by"] != "ai-builder" {
+		if !external && (claim.Labels["aib.io/cluster-machine-id"] != p.ClusterMachineID || claim.Labels["app.kubernetes.io/managed-by"] != "ai-builder") {
 			return nil, remoteError("CLUSTER_OBJECT_CONFLICT", "Workspace PVC belongs to another resource")
+		}
+		if p.WorkspaceStorageAccessMode != "" && !slices.Contains(claim.Spec.AccessModes, mode) && !(mode == corev1.ReadWriteOnce && slices.Contains(claim.Spec.AccessModes, corev1.ReadWriteMany)) {
+			return nil, remoteError("PVC_ACCESS_MODE_MISMATCH", "The workspace PVC does not support the configured access mode")
+		}
+		if mode == corev1.ReadWriteOnce {
+			// The first Pod may self-match; later Pods must attach on that host.
+			hash := sha256.Sum256([]byte(name))
+			selector := map[string]string{"aib.io/workspace-pvc": hex.EncodeToString(hash[:16])}
+			for key, value := range selector {
+				podLabels[key] = value
+			}
+			affinity = &corev1.Affinity{PodAffinity: &corev1.PodAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{LabelSelector: &metav1.LabelSelector{MatchLabels: selector}, TopologyKey: "kubernetes.io/hostname"}}}}
 		}
 		workspace.VolumeSource = corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: name}}
 	}
@@ -235,6 +265,10 @@ func runKubernetesClusterOperation(ctx context.Context, r RemoteRequest) (json.R
 		secretData["AI_BUILDER_ENROLLMENT_TOKEN"] = []byte(p.EnrollmentToken)
 		secretData["AI_BUILDER_CONTROLLER_URL"] = []byte(p.ControllerURL)
 		secretData["AI_BUILDER_WORKER_NAME"] = []byte(p.PodName)
+		if p.WorkspaceStorage == "platform" {
+			// First-class workspaces on emptyDir must share their pinned Worker.
+			secretData["AI_BUILDER_CAPACITY"] = []byte("4")
+		}
 		secret, err = k.core.Secrets(p.Namespace).Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: secretName, Labels: clusterPodLabels(p)}, Type: corev1.SecretTypeOpaque, Data: secretData}, metav1.CreateOptions{})
 	}
 	if err != nil {
@@ -252,7 +286,7 @@ func runKubernetesClusterOperation(ctx context.Context, r RemoteRequest) (json.R
 			{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: clusterEnvConfigMapName}, Optional: &yes}},
 			{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: secretName}}},
 		}
-		pod, err = k.core.Pods(p.Namespace).Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: p.PodName, Labels: clusterPodLabels(p)}, Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, AutomountServiceAccountToken: &no, SecurityContext: &corev1.PodSecurityContext{RunAsNonRoot: &yes, RunAsUser: &uid, RunAsGroup: &uid, FSGroup: &uid, FSGroupChangePolicy: &fsGroupPolicy}, Containers: []corev1.Container{{Name: "worker", Image: p.Image, ImagePullPolicy: corev1.PullPolicy(p.ImagePullPolicy), EnvFrom: envFrom, VolumeMounts: []corev1.VolumeMount{{Name: "workspace", MountPath: "/workspace"}}}}, Volumes: []corev1.Volume{workspace}}}, metav1.CreateOptions{})
+		pod, err = k.core.Pods(p.Namespace).Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: p.PodName, Labels: podLabels}, Spec: corev1.PodSpec{Affinity: affinity, RestartPolicy: corev1.RestartPolicyNever, AutomountServiceAccountToken: &no, SecurityContext: &corev1.PodSecurityContext{RunAsNonRoot: &yes, RunAsUser: &uid, RunAsGroup: &uid, FSGroup: &uid, FSGroupChangePolicy: &fsGroupPolicy}, Containers: []corev1.Container{{Name: "worker", Image: p.Image, ImagePullPolicy: corev1.PullPolicy(p.ImagePullPolicy), EnvFrom: envFrom, VolumeMounts: []corev1.VolumeMount{{Name: "workspace", MountPath: "/workspace"}}}}, Volumes: []corev1.Volume{workspace}}}, metav1.CreateOptions{})
 	}
 	if err != nil {
 		return nil, kubeError(err, true)

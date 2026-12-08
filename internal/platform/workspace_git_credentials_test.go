@@ -1,7 +1,7 @@
 package platform
 
 import (
-	"os"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -13,10 +13,10 @@ func TestGitRemoteHostAndCredentialSelection(t *testing.T) {
 		hostPort string
 		hostname string
 	}{
-		{"https://GitHub.com/example-org/design.git", "github.com", "github.com"},
+		{"https://Github.example.test/example-org/design.git", "github.example.test", "github.example.test"},
 		{"https://gitlab.example.test:20443/example-org/server.git", "gitlab.example.test:20443", "gitlab.example.test"},
 		{"ssh://git@git.example.test:20022/example-org/studio.git", "git.example.test:20022", "git.example.test"},
-		{"git@GitHub.com:example-org/private-docs.git", "github.com", "github.com"},
+		{"git@Github.example.test:example-org/private-docs.git", "github.example.test", "github.example.test"},
 		{"/tmp/local-repo", "", ""},
 		{"file:///tmp/local-repo", "", ""},
 	}
@@ -30,7 +30,7 @@ func TestGitRemoteHostAndCredentialSelection(t *testing.T) {
 	creds, err := parseGitCredentials(map[string]any{
 		"gitCredential": map[string]any{"type": "api_key", "username": "def", "secret": "DEF_SECRET"},
 		"gitCredentials": map[string]any{
-			"GitHub.com":                map[string]any{"type": "api_key", "username": "gh", "secret": "GH_SECRET"},
+			"Github.example.test":       map[string]any{"type": "api_key", "username": "gh", "secret": "GH_SECRET"},
 			"gitlab.example.test":       map[string]any{"type": "password", "username": "gl-bare", "secret": "GL_BARE_SECRET"},
 			"gitlab.example.test:20443": map[string]any{"type": "password", "username": "gl-port", "secret": "GL_PORT_SECRET"},
 		},
@@ -39,7 +39,7 @@ func TestGitRemoteHostAndCredentialSelection(t *testing.T) {
 		t.Fatalf("parseGitCredentials: %v", err)
 	}
 
-	if got := creds.forRemote("https://github.com/example-org/private-docs.git"); got.Secret != "GH_SECRET" {
+	if got := creds.forRemote("https://github.example.test/example-org/private-docs.git"); got.Secret != "GH_SECRET" {
 		t.Fatalf("github secret = %q, want GH_SECRET", got.Secret)
 	}
 	if got := creds.forRemote("https://gitlab.example.test:20443/example-org/server.git"); got.Secret != "GL_PORT_SECRET" {
@@ -60,51 +60,38 @@ func TestGitAuthPoolIsolationAndCleanup(t *testing.T) {
 	pool := newGitAuthPool(gitCredentialSet{
 		Default: gitCredential{Type: "api_key", Username: "def", Secret: "DEF_SECRET"},
 		ByHost: map[string]gitCredential{
-			"github.com":       {Type: "api_key", Username: "gh", Secret: "GH_SECRET"},
-			"git.example.test": {Type: "password", Username: "gl", Secret: "GL_SECRET"},
+			"github.example.test": {Type: "api_key", Username: "gh", Secret: "GH_SECRET"},
+			"git.example.test":    {Type: "password", Username: "gl", Secret: "GL_SECRET"},
 		},
 	})
 
-	envVal := func(env []string, key string) string {
-		prefix := key + "="
-		for _, item := range env {
-			if strings.HasPrefix(item, prefix) {
-				return strings.TrimPrefix(item, prefix)
+	t.Cleanup(pool.close)
+	originFor := func(remote string) string {
+		t.Helper()
+		env, err := pool.envFor(remote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range env {
+			if strings.Contains(entry, "AIB_GIT_SECRET") || strings.Contains(entry, "GH_SECRET") || strings.Contains(entry, "GL_SECRET") {
+				t.Fatal("bootstrap secret in a Git environment")
+			}
+			if key, ok := strings.CutPrefix(entry, "GIT_CONFIG_KEY_0=url."); ok {
+				return strings.TrimSuffix(key, ".insteadOf")
 			}
 		}
+		t.Fatal("missing Git bootstrap proxy")
 		return ""
 	}
-
-	ghEnv, err := pool.envFor("https://github.com/example-org/private-docs.git")
-	if err != nil {
-		t.Fatalf("gh envFor: %v", err)
+	gh := originFor("https://github.example.test/example-org/docs.git")
+	gl := originFor("https://git.example.test/example-org/server.git")
+	if gh == gl || originFor("https://github.example.test/example-org/docs.git") != gh {
+		t.Fatal("per-remote bootstrap relay is not isolated or reused")
 	}
-	glEnv, err := pool.envFor("https://git.example.test/example-org/server.git")
-	if err != nil {
-		t.Fatalf("gl envFor: %v", err)
-	}
-	ghEnv2, err := pool.envFor("https://github.com/example-org/design.git")
-	if err != nil {
-		t.Fatalf("gh envFor2: %v", err)
-	}
-
-	if envVal(ghEnv, "AIB_GIT_SECRET") != "GH_SECRET" || envVal(glEnv, "AIB_GIT_SECRET") != "GL_SECRET" {
-		t.Fatalf("mismatched secrets: gh=%q gl=%q", envVal(ghEnv, "AIB_GIT_SECRET"), envVal(glEnv, "AIB_GIT_SECRET"))
-	}
-	ghAskpass := envVal(ghEnv, "GIT_ASKPASS")
-	glAskpass := envVal(glEnv, "GIT_ASKPASS")
-	if ghAskpass == "" || glAskpass == "" || ghAskpass == glAskpass {
-		t.Fatalf("expected distinct askpass paths, got gh=%q gl=%q", ghAskpass, glAskpass)
-	}
-	if envVal(ghEnv2, "GIT_ASKPASS") != ghAskpass {
-		t.Fatalf("expected cached askpass for same credential")
-	}
-
 	pool.close()
-	for _, p := range []string{ghAskpass, glAskpass} {
-		if _, err := os.Stat(p); !os.IsNotExist(err) {
-			t.Fatalf("expected temp askpass %q to be cleaned up, stat err=%v", p, err)
-		}
+	if response, err := http.Get(gh); err == nil {
+		response.Body.Close()
+		t.Fatal("bootstrap relay was retained after cleanup")
 	}
 
 	if got := managedSyncTimeout(0); got != 2*time.Minute {

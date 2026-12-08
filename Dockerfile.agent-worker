@@ -6,7 +6,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 GOAMD64=v1 go build -trimpath -o /out/ai-builder-node ./cmd/node
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 ARG INSTALL_NODEJS=1
 ARG INSTALL_CODEX=1
 ARG INSTALL_CLAUDE=1
