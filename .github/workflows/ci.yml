@@ -196,20 +196,24 @@ jobs:
           labels: ${{ steps.meta_worker.outputs.labels }}
           cache-from: type=gha,scope=worker
           cache-to: type=gha,scope=worker,mode=max
-      - name: Download binaries for tag release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      - name: Download binaries for GitHub Release
+        if: env.PUBLISH_ELIGIBLE == 'true'
         uses: actions/download-artifact@v4
         with:
           name: node-binaries
           path: dist-bin
-      - name: Publish GitHub Release on version tag
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release (stable tag or dev pre-release)
+        if: env.PUBLISH_ELIGIBLE == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${APP_VERSION}"
+          PRERELEASE_FLAG=""
+          if [ "${RELEASE_CHANNEL}" != "stable" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist-bin/* --clobber
           else
-            gh release create "${TAG}" dist-bin/* --title "${TAG}" --generate-notes
+            gh release create "${TAG}" dist-bin/* ${PRERELEASE_FLAG} --title "${TAG}" --generate-notes
           fi
