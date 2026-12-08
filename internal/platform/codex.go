@@ -579,6 +579,27 @@ func (c *Codex) onMessage(message map[string]any) {
 		return
 	}
 	switch method {
+	case "thread/tokenUsage/updated":
+		usage := objectValue(params, "tokenUsage")
+		if usage == nil {
+			usage = objectValue(params, "token_usage")
+		}
+		counts := objectValue(usage, "last")
+		if counts == nil {
+			counts = objectValue(usage, "total")
+		}
+		data := map[string]any{}
+		used := copyUsageCount(data, "usedTokens", counts, "totalTokens", "total_tokens")
+		window := copyUsageCount(data, "contextWindow", usage, "modelContextWindow", "model_context_window")
+		if used > 0 || window > 0 {
+			if total, ok := data["usedTokens"]; ok {
+				data["totalTokens"] = total
+			}
+			copyUsageCount(data, "inputTokens", counts, "inputTokens", "input_tokens")
+			copyUsageCount(data, "cachedTokens", counts, "cachedInputTokens", "cached_input_tokens")
+			copyUsageCount(data, "outputTokens", counts, "outputTokens", "output_tokens")
+			_ = c.publish("context_usage", "", data)
+		}
 	case "turn/started":
 		c.mu.Lock()
 		if c.turnDone != nil && c.turnID == "" {

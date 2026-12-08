@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -108,7 +109,7 @@ func TestGitAuthPoolIsolationAndCleanup(t *testing.T) {
 	}
 	subrepos := make([]repoEntry, 24)
 	for i := range subrepos {
-		subrepos[i] = repoEntry{RelPath: "repo/r", RemoteURL: "https://example.test/r.git"}
+		subrepos[i] = repoEntry{RelPath: fmt.Sprintf("repo/r%d", i), RemoteURL: fmt.Sprintf("https://example.test/r%d.git", i)}
 	}
 	if got := workspaceCommandTimeout(Command{Type: "workspace_prepare", Payload: map[string]any{"repoManifest": repoManifest{Subrepos: subrepos}}}); got != 14*time.Minute {
 		t.Fatalf("workspace_prepare(24) timeout = %v, want 14m", got)

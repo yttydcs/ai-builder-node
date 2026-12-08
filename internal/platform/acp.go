@@ -271,7 +271,18 @@ func (a *ACP) receive(m map[string]any) {
 			_ = a.emit("tool_call", "", u)
 		case "tool_call_update":
 			_ = a.emit("tool_result", "", u)
-		case "agent_thought_chunk", "plan", "current_mode_update", "usage_update", "session_info_update":
+		case "usage_update":
+			data := map[string]any{}
+			used := copyUsageCount(data, "usedTokens", u, "used", "usedTokens", "used_tokens", "totalTokens", "total_tokens")
+			window := copyUsageCount(data, "contextWindow", u, "size", "contextWindow", "context_window", "limit")
+			if used > 0 || window > 0 {
+				copyUsageCount(data, "inputTokens", u, "inputTokens", "input_tokens")
+				copyUsageCount(data, "cachedTokens", u, "cachedTokens", "cached_tokens", "cache_read_input_tokens")
+				copyUsageCount(data, "outputTokens", u, "outputTokens", "output_tokens")
+				copyUsageCount(data, "totalTokens", u, "totalTokens", "total_tokens")
+				_ = a.emit("context_usage", "", data)
+			}
+		case "agent_thought_chunk", "plan", "current_mode_update", "session_info_update":
 			// Non-transcript ACP progress updates; avoid noisy notice spam.
 		default:
 			if text := strings.TrimSpace(stringValue(u, "message")); text != "" {
