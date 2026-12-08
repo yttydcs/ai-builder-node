@@ -8,19 +8,31 @@ import (
 	"testing"
 )
 
-func TestWorkspaceBootstrapSSHWithoutPrivateSocketFailsClosed(t *testing.T) {
+func TestWorkspaceBootstrapSSHWindowsTempKeyCleanedUp(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("TMP", root)
 	t.Setenv("TEMP", root)
 	t.Setenv("TMPDIR", root)
 	pool := newGitAuthPool(gitCredentialSet{Default: gitCredential{Type: "ssh_key", Secret: "synthetic-test-key-material"}})
-	defer pool.close()
 	env, err := pool.envFor("ssh://git@git.example.test/repo.git")
-	if err == nil || !strings.Contains(err.Error(), "private Unix agent socket") || env != nil {
-		t.Fatalf("SSH bootstrap did not fail closed: %v", err)
+	if err != nil {
+		t.Fatalf("expected Windows SSH bootstrap env, got %v", err)
 	}
+	found := false
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "GIT_SSH_COMMAND=") && strings.Contains(entry, "IdentitiesOnly=yes") {
+			found = true
+		}
+		if strings.Contains(entry, "synthetic-test-key-material") {
+			t.Fatal("SSH private key must not appear in process environment")
+		}
+	}
+	if !found {
+		t.Fatalf("expected GIT_SSH_COMMAND in env, got %v", env)
+	}
+	pool.close()
 	entries, err := os.ReadDir(root)
 	if err != nil || len(entries) != 0 {
-		t.Fatal("SSH fallback created a temporary key or socket file")
+		t.Fatalf("expected temporary SSH key file to be removed on close, remaining=%d err=%v", len(entries), err)
 	}
 }

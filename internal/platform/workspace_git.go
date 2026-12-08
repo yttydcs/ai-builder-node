@@ -200,7 +200,49 @@ func gitEnvironment() []string {
 	return append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1")
 }
 
-// No command output is included in errors: a remote server can echo credentials.
+func sanitizeGitStderr(raw string) string {
+	var line string
+	for _, part := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "fatal:") || strings.HasPrefix(trimmed, "error:") {
+			line = trimmed
+			break
+		}
+		if line == "" {
+			line = trimmed
+		}
+	}
+	if line == "" {
+		return ""
+	}
+	// Strip any embedded userinfo from URLs so diagnostics never leak credentials.
+	for _, scheme := range []string{"https://", "http://", "ssh://"} {
+		for idx := strings.Index(line, scheme); idx >= 0; {
+			rest := line[idx+len(scheme):]
+			end := strings.IndexAny(rest, " \t'\"<>")
+			if end < 0 {
+				end = len(rest)
+			}
+			authority := rest[:end]
+			if at := strings.IndexByte(authority, '@'); at >= 0 {
+				line = line[:idx+len(scheme)] + "***@" + rest[at+1:]
+			}
+			next := strings.Index(line[idx+len(scheme):], scheme)
+			if next < 0 {
+				break
+			}
+			idx += len(scheme) + next
+		}
+	}
+	if len(line) > 240 {
+		line = line[:240] + "..."
+	}
+	return line
+}
+
 func runGit(ctx context.Context, cwd string, env []string, input io.Reader, args ...string) (string, error) {
 	base := []string{"-c", "core.hooksPath=", "-c", "core.fsmonitor=false", "-c", "credential.helper=", "-C", cwd}
 	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
@@ -210,12 +252,34 @@ func runGit(ctx context.Context, cwd string, env []string, input io.Reader, args
 	}
 	cmd.Stdin = input
 	var out gitOutputBuffer
+	var stderrBuf bytes.Buffer
 	cmd.Stdout = &out
-	cmd.Stderr = io.Discard
+	cmd.Stderr = &limitedWriter{w: &stderrBuf, limit: 4096}
 	if err := cmd.Run(); err != nil {
+		if detail := sanitizeGitStderr(stderrBuf.String()); detail != "" {
+			return "", fmt.Errorf("git %s failed: %w (%s)", args[0], err, detail)
+		}
 		return "", fmt.Errorf("git %s failed: %w", args[0], err)
 	}
 	return out.String(), nil
+}
+
+type limitedWriter struct {
+	w     io.Writer
+	limit int
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	if l.limit <= 0 {
+		return len(p), nil
+	}
+	n := len(p)
+	if n > l.limit {
+		p = p[:l.limit]
+	}
+	_, _ = l.w.Write(p)
+	l.limit -= len(p)
+	return n, nil
 }
 
 type gitOutputBuffer struct{ buffer bytes.Buffer }
@@ -255,25 +319,8 @@ func (p *gitAuthPool) gitAuth(remote string, credential gitCredential) ([]string
 	return nil, nil, errors.New("Git credential requires a matching HTTPS or SSH remote")
 }
 
-func (r *Runtime) bootstrapGitAuth(c Command, creds gitCredentialSet) (*gitAuthPool, error) {
-	pool := newGitAuthPool(creds)
-	if !boolValue(c.Payload, "gitBootstrapProxy") {
-		return pool, nil
-	}
-	if r.client == nil || r.store == nil || !safeID.MatchString(c.ID) {
-		return nil, errors.New("missing Node authorization for Git bootstrap")
-	}
-	id, token := r.store.Credentials()
-	if !safeID.MatchString(id) || token == "" {
-		return nil, errors.New("missing Node authorization for Git bootstrap")
-	}
-	relay, err := startBootstrapGitRelay(r.cfg.ControllerURL, "/api/v1/node/git-proxy/"+id+"/"+c.ID, "Bearer "+token)
-	if err != nil {
-		return nil, err
-	}
-	pool.proxy = relay
-	pool.cleanups = append(pool.cleanups, relay.close)
-	return pool, nil
+func (r *Runtime) bootstrapGitAuth(_ Command, creds gitCredentialSet) (*gitAuthPool, error) {
+	return newGitAuthPool(creds), nil
 }
 
 func validGitRemote(remote string) bool {

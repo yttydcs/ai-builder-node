@@ -50,33 +50,9 @@ func StartWire(profile HarnessConfig, cwd string, onMessage func(map[string]any)
 	for key, value := range profile.runtimeEnv {
 		managedEnv[key] = value
 	}
-	var relay *gitLoopback
-	started := false
-	if profile.gitRelay != nil {
-		var err error
-		relay, err = profile.gitRelay.start()
-		if err != nil {
-			return nil, fmt.Errorf("start the session runtime relay: %w", err)
-		}
-		defer func() {
-			if !started {
-				relay.close()
-			}
-		}()
-		delete(managedEnv, "AIB_SESSION_TOKEN")
-		managedEnv["AIB_RUNTIME_ENDPOINT"], managedEnv["AIB_RUNTIME_RELAY_KEY"] = relay.origin, relay.apiKey
-		gitOrigin := relay.origin + "/git/" + relay.key + "/"
-		if len(profile.gitRelay.hosts) > 0 {
-			if err := gitRewrite(managedEnv, "http."+gitOrigin+".proxy", "", true); err != nil {
-				return nil, err
-			}
-		}
-		for _, host := range profile.gitRelay.hosts {
-			prefix := gitOrigin + host + "/"
-			if err := gitRewrite(managedEnv, "url."+prefix+".insteadOf", "https://"+host+"/", true); err != nil {
-				return nil, err
-			}
-		}
+	if aibPath := managedEnv["AIB_CLI_PATH"]; aibPath != "" && managedEnv["AIB_SESSION_TOKEN"] != "" {
+		quoted := strings.ReplaceAll(strings.ReplaceAll(aibPath, `\`, `/`), `"`, `\"`)
+		_ = gitRewrite(managedEnv, "credential.helper", `!"`+quoted+`" git-credential`, true)
 	}
 	if accountVendor(profile) == "antigravity" && headlessAntigravityForceFileStorage() &&
 		managedEnv["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "" {
@@ -128,11 +104,8 @@ func StartWire(profile HarnessConfig, cwd string, onMessage func(map[string]any)
 		return nil, fmt.Errorf("establish owned Harness process boundary: %w", err)
 	}
 	w := &Wire{cmd: cmd, in: in, pending: map[string]chan wireResponse{}, done: make(chan struct{})}
-	if relay != nil {
-		w.secrets = append(w.secrets, relay.key)
-	}
 	for key, value := range managedEnv {
-		if value != "" && key != "AGY_ADC_AUTH" && key != "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && key != "PATH" && (!strings.HasPrefix(key, "AIB_") || key == "AIB_SESSION_TOKEN" || key == "AIB_RUNTIME_RELAY_KEY") {
+		if value != "" && key != "AGY_ADC_AUTH" && key != "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && key != "PATH" && (!strings.HasPrefix(key, "AIB_") || key == "AIB_SESSION_TOKEN") {
 			w.secrets = append(w.secrets, value)
 		}
 	}
@@ -163,7 +136,6 @@ func StartWire(profile HarnessConfig, cwd string, onMessage func(map[string]any)
 			}
 		}
 	}()
-	started = true
 	go func() {
 		scan := bufio.NewScanner(out)
 		// Native agents such as Pi echo user image Base64 blocks in message_start/message_end frames.
@@ -208,9 +180,6 @@ func StartWire(profile HarnessConfig, cwd string, onMessage func(map[string]any)
 			_ = killOwnedProcess(cmd)
 		}
 		err := cmd.Wait()
-		if relay != nil {
-			relay.close()
-		}
 		err = errors.Join(err, releaseOwnedProcess(cmd))
 		if readErr != nil {
 			err = readErr

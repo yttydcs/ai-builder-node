@@ -74,20 +74,13 @@ func (r *Runtime) runtimeProfile(profile HarnessConfig, c Command) (HarnessConfi
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" || u.Scheme != "https" && u.Scheme != "http" || len(token) != 38 || !strings.HasPrefix(token, "asess_") {
 		return profile, errors.New("invalid session runtime endpoint or token")
 	}
-	var hosts []string
-	if raw := c.Payload["gitProxyHosts"]; raw != nil {
-		if err := decodeGitValue(raw, &hosts); err != nil || len(hosts) > 1023 {
-			return profile, errors.New("invalid session Git proxy host list")
-		}
-		for _, host := range hosts {
-			parsed, err := url.Parse("https://" + host)
-			if err != nil || parsed.Host != host || parsed.Hostname() == "" || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
-				return profile, errors.New("invalid session Git proxy host")
-			}
-		}
+	profile.runtimeEnv = map[string]string{
+		"AIB_RUNTIME_ENDPOINT": strings.TrimRight(endpoint, "/"),
+		"AIB_SESSION_TOKEN":    token,
+		"AIB_CLI_PATH":         r.aibPath,
+		"AIB_SESSION_ID":       c.SessionID,
+		"AIB_PROJECT_ID":       stringValue(c.Payload, "projectId"),
 	}
-	profile.gitRelay = &runtimeGitRelay{endpoint: strings.TrimRight(endpoint, "/"), token: token, hosts: hosts}
-	profile.runtimeEnv = map[string]string{"AIB_CLI_PATH": r.aibPath, "AIB_SESSION_ID": c.SessionID, "AIB_PROJECT_ID": stringValue(c.Payload, "projectId")}
 	if r.store != nil {
 		profile.runtimeEnv["AIB_SKILL_CACHE_DIR"] = cloudSkillStoragePath(r.store.path)
 	}

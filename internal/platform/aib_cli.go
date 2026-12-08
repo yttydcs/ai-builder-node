@@ -286,7 +286,7 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 		return runAIBWorkspace(ctx, args, out)
 	}
 	if domain == "git-credential" {
-		return runAIBGitCredential(args, in)
+		return runAIBGitCredential(ctx, args, in, out)
 	}
 	action := ""
 	if domain == "memory" || domain == "session" || domain == "auth" || domain == "skill" || domain == "device" || domain == "file" || domain == "table" || domain == "script" || domain == "event" || domain == "message" {

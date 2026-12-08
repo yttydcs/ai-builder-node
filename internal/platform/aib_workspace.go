@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -249,15 +250,78 @@ func runAIBWorkspace(ctx context.Context, args []string, out io.Writer) error {
 	}
 }
 
-func runAIBGitCredential(args []string, in io.Reader) error {
-	if len(args) == 1 {
-		switch args[0] {
-		case "store", "erase":
-			return discardGitCredential(in)
-		case "capability", "get":
-			// A legacy Git config may still call this helper. Return no credentials.
-			return nil
+func runAIBGitCredential(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+	if len(args) != 1 {
+		return errors.New("use aib git-credential get|store|erase")
+	}
+	switch args[0] {
+	case "store", "erase":
+		return discardGitCredential(in)
+	case "capability":
+		return nil
+	case "get":
+	default:
+		return errors.New("use aib git-credential get|store|erase")
+	}
+	fields := map[string]string{}
+	scanner := bufio.NewScanner(io.LimitReader(in, 64<<10))
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" {
+			break
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if ok {
+			fields[strings.TrimSpace(k)] = v
 		}
 	}
-	return errors.New("aib git-credential is retired. Use native Git in the AI Builder session.")
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	proto := strings.ToLower(strings.TrimSpace(fields["protocol"]))
+	host := strings.TrimSpace(fields["host"])
+	if host == "" || (proto != "" && proto != "https" && proto != "http") {
+		return nil
+	}
+	creds, err := loadAIBCredentials()
+	if err != nil {
+		return nil
+	}
+	client, err := newAIBClient(creds)
+	if err != nil {
+		return nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	body := map[string]any{
+		"protocol":  proto,
+		"host":      host,
+		"path":      fields["path"],
+		"operation": "fetch",
+	}
+	if branch := strings.TrimSpace(os.Getenv("AIB_WORKSPACE_BRANCH")); branch != "" {
+		body["branch"] = branch
+	}
+	raw, _, err := client.request(reqCtx, http.MethodPost, "/runtime/git-credential", body)
+	if err != nil {
+		// Unconfigured hosts return 404; let Git fall through to any other configured helper.
+		if strings.Contains(err.Error(), "NOT_FOUND") || strings.Contains(err.Error(), "404") {
+			return nil
+		}
+		return err
+	}
+	var resp struct {
+		Username string `json:"username"`
+		Secret   string `json:"secret"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil || resp.Secret == "" {
+		return nil
+	}
+	if resp.Username != "" {
+		if _, err := fmt.Fprintf(out, "username=%s\n", resp.Username); err != nil {
+			return err
+		}
+	}
+	_, err = fmt.Fprintf(out, "password=%s\n", resp.Secret)
+	return err
 }

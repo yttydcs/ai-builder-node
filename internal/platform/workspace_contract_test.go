@@ -319,8 +319,13 @@ func TestAIBWorkspaceCLIAndRetiredCredentialHelper(t *testing.T) {
 		_ = json.NewEncoder(out).Encode(map[string]any{"workspace": fork})
 	})
 	mux.HandleFunc("POST /api/v1/runtime/git-credential", func(out http.ResponseWriter, r *http.Request) {
-		t.Error("retired helper attempted to contact the controller")
-		out.WriteHeader(http.StatusGone)
+		requireHeader(r)
+		var in map[string]string
+		if json.NewDecoder(r.Body).Decode(&in) != nil || in["host"] != "git.example.test" || in["protocol"] != "https" {
+			out.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(out).Encode(map[string]string{"username": "scoped", "secret": "synthetic-token"})
 	})
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
@@ -333,6 +338,7 @@ func TestAIBWorkspaceCLIAndRetiredCredentialHelper(t *testing.T) {
 		{[]string{"workspace", "info", "--format", "json"}, wsFixtureParent},
 		{[]string{"workspace", "diff", "--format", "json"}, `"clean":true`},
 		{[]string{"workspace", "fork", "--name", "Next", "--branch", "ws/next"}, wsFixtureBranch},
+		{[]string{"git-credential", "get"}, "username=scoped\npassword=synthetic-token\n"},
 	} {
 		var out bytes.Buffer
 		err := RunAIB(t.Context(), test.args, strings.NewReader("protocol=https\nhost=git.example.test\npath=org/repo.git\n\n"), &out)
@@ -340,7 +346,7 @@ func TestAIBWorkspaceCLIAndRetiredCredentialHelper(t *testing.T) {
 			t.Fatalf("%v: %q, %v", test.args, out.String(), err)
 		}
 	}
-	for _, action := range []string{"capability", "get", "store", "erase"} {
+	for _, action := range []string{"capability", "store", "erase"} {
 		var out bytes.Buffer
 		if err := RunAIB(t.Context(), []string{"git-credential", action}, strings.NewReader("password=synthetic-password\n"), &out); err != nil || out.Len() != 0 {
 			t.Fatal(action, err)
