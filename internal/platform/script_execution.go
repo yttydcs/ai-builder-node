@@ -228,15 +228,18 @@ func (r *Runtime) dispatchScript(c Command) error {
 		}
 		return r.store.Complete(c, map[string]any{"ok": true})
 	}
-	ctx, stop := context.WithCancel(r.ctx)
-	if len(r.sessions)+len(r.scriptRuns) >= r.store.MachineSettings(r.cfg.Capacity).Capacity {
+	if r.updating || len(r.sessions)+len(r.scriptRuns) >= r.store.MachineSettings(r.cfg.Capacity).Capacity {
+		message := "Node execution capacity is full."
+		if r.updating {
+			message = "Node is restarting for an update."
+		}
 		r.mu.Unlock()
-		stop()
-		if err := reporter.emit(scriptRunEvent{Type: "finished", Status: "failed", ErrorMessage: "Node execution capacity is full."}); err != nil {
+		if err := reporter.emit(scriptRunEvent{Type: "finished", Status: "failed", ErrorMessage: message}); err != nil {
 			return err
 		}
 		return r.store.Complete(c, map[string]any{"ok": true})
 	}
+	ctx, stop := context.WithCancel(r.ctx)
 	if r.scriptRuns == nil {
 		r.scriptRuns = map[string]context.CancelFunc{}
 	}

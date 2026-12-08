@@ -47,6 +47,9 @@ type ownedSession struct {
 	catalogSnapshot    catalogSnapshot
 }
 type Runtime struct {
+	updateMode          string
+	updating            bool
+	stopForUpdate       context.CancelFunc
 	quotaGeneration     map[string]string
 	observations        map[string]Event
 	observationRunning  bool
@@ -129,7 +132,7 @@ func NewRuntime(cfg Config, statePath string) (*Runtime, error) {
 			known[p.ID] = caps
 		}
 	}
-	return &Runtime{aibPath: aibPath, cfg: cfg, sandbox: sandbox, store: s, client: NewClient(cfg.ControllerURL, s), instance: randomID(), sessions: map[string]*ownedSession{}, negotiated: known, fatal: make(chan error, 1), queues: map[string]chan Command{}, discovered: map[string]Harness{}, probe: func(profiles []HarnessConfig) []Harness { return discoverProfiles(profiles, !cfg.DisableAutoDiscovery) }}, nil
+	return &Runtime{updateMode: localSelfUpdateMode(), aibPath: aibPath, cfg: cfg, sandbox: sandbox, store: s, client: NewClient(cfg.ControllerURL, s), instance: randomID(), sessions: map[string]*ownedSession{}, negotiated: known, fatal: make(chan error, 1), queues: map[string]chan Command{}, discovered: map[string]Harness{}, probe: func(profiles []HarnessConfig) []Harness { return discoverProfiles(profiles, !cfg.DisableAutoDiscovery) }}, nil
 }
 func profileFingerprint(p HarnessConfig) string {
 	// Operational budgets do not change a native session's executable identity.
@@ -174,7 +177,7 @@ func (r *Runtime) machinePayload() map[string]any {
 		}
 		hs[i].Capabilities.Inspect = hs[i].Available
 	}
-	return map[string]any{"name": r.cfg.Name, "controllerUrl": r.cfg.ControllerURL, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": "1", "instanceId": r.instance, "capacity": settings.Capacity, "settingsVersion": settings.SettingsVersion, "machineSettings": true, "resources": collector.snapshot(), "roots": r.cfg.Roots, "harnesses": hs, "activeSessionIds": ids, "sessionConfig": true, "catalogProbe": true, "resourceSync": true, "accountSync": true, "workspaceProbe": true, "workspaceRuntime": true, "gitProxyRuntime": true, "worktreeIfGit": true, "aibRuntime": true, "cloudSkills": true, "scriptExecution": true, "nodeStorage": true, "storage": r.storageReport()}
+	return map[string]any{"name": r.cfg.Name, "controllerUrl": r.cfg.ControllerURL, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": BuildVersion, "nodeChannel": BuildChannel, "nodeCommit": BuildCommit, "buildTime": BuildTime, "selfUpdateMode": r.updateMode, "selfUpdate": true, "instanceId": r.instance, "capacity": settings.Capacity, "settingsVersion": settings.SettingsVersion, "machineSettings": true, "resources": collector.snapshot(), "roots": r.cfg.Roots, "harnesses": hs, "activeSessionIds": ids, "sessionConfig": true, "catalogProbe": true, "resourceSync": true, "accountSync": true, "workspaceProbe": true, "workspaceRuntime": true, "gitProxyRuntime": true, "worktreeIfGit": true, "aibRuntime": true, "cloudSkills": true, "scriptExecution": true, "nodeStorage": true, "storage": r.storageReport()}
 }
 func (r *Runtime) refreshProfile(profile HarnessConfig) {
 	found := r.probe([]HarnessConfig{profile})
@@ -216,7 +219,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 	defer r.store.Close()
 	runCtx, cancel := context.WithCancel(ctx)
 	ctx = runCtx
-	r.ctx = runCtx
+	r.ctx, r.stopForUpdate = runCtx, cancel
 	r.startDiscovery(runCtx)
 	defer func() { cancel(); r.shutdown(); r.wg.Wait() }()
 	id, _ := r.store.Credentials()
@@ -387,7 +390,7 @@ func wait(ctx context.Context, d time.Duration) bool {
 func (r *Runtime) dispatch(c Command) error {
 	id, _ := r.store.Credentials()
 	validSession := safeID.MatchString(c.SessionID)
-	if c.Type == "script_start" || c.Type == "script_cancel" || c.Type == "repo_sync" || c.Type == "git_diff" || c.Type == "workspace_probe" || c.Type == "workspace_files" || c.Type == "inspect" || c.Type == "inspect_cancel" || c.Type == "harness_sync" || c.Type == "machine_settings" || c.Type == "account_sync" || workspaceCommand(c.Type) {
+	if c.Type == "self_update" || c.Type == "script_start" || c.Type == "script_cancel" || c.Type == "repo_sync" || c.Type == "git_diff" || c.Type == "workspace_probe" || c.Type == "workspace_files" || c.Type == "inspect" || c.Type == "inspect_cancel" || c.Type == "harness_sync" || c.Type == "machine_settings" || c.Type == "account_sync" || workspaceCommand(c.Type) {
 		validSession = c.SessionID == ""
 	}
 	if c.MachineID != id || !safeID.MatchString(c.ID) || !validSession {
@@ -423,6 +426,8 @@ func (r *Runtime) dispatch(c Command) error {
 		queueKey = "#machine-settings"
 	} else if c.Type == "account_sync" {
 		queueKey = "#account-sync"
+	} else if c.Type == "self_update" {
+		queueKey = "#self-update"
 	}
 	queue := r.queues[queueKey]
 	if queue == nil {
@@ -446,6 +451,10 @@ func (r *Runtime) sessionWorker(queue <-chan Command) {
 		case <-r.ctx.Done():
 			return
 		case c := <-queue:
+			if c.Type == "self_update" {
+				r.runSelfUpdate(c)
+				continue
+			}
 			if workspaceCommand(c.Type) {
 				if err := r.store.Complete(c, r.runWorkspace(c)); err != nil {
 					r.fail(err)
@@ -961,6 +970,12 @@ func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error
 	s := &ownedSession{workspaceGrounding: grounding, archiveMode: archiveMode, catalogOpenID: c.ID, persistArchive: boolValue(c.Payload, "persistArchive"), archiveVendor: accountVendor(profile), autoApprove: boolValue(c.Payload, "autoApprove"), cancel: cancel, ctx: ctx, harnessID: profile.ID, cwd: cwd, projectID: projectID, catalogSnapshot: r.catalogSnapshot(profile)}
 	r.lifecycleMu.Lock()
 	r.mu.Lock()
+	if r.updating {
+		r.mu.Unlock()
+		r.lifecycleMu.Unlock()
+		cancel()
+		return errors.New("Node is restarting for an update")
+	}
 	if _, ok := r.sessions[c.SessionID]; ok {
 		r.mu.Unlock()
 		r.lifecycleMu.Unlock()
@@ -1198,6 +1213,10 @@ func (r *Runtime) beginPromptWithConfig(c Command, confirmed *NativeConfigResult
 	if s == nil || s.closed || !s.ready {
 		r.mu.Unlock()
 		return nil, errors.New("session is not owned by this Node instance; resume native history in a new supported session")
+	}
+	if r.updating {
+		r.mu.Unlock()
+		return nil, errors.New("Node is restarting for an update")
 	}
 	if s.busy {
 		r.mu.Unlock()

@@ -3,13 +3,14 @@ package main
 import (
 	"context"
 	"fmt"
-	"github.com/ai-builder/node/internal/platform"
 	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/ai-builder/node/internal/platform"
 )
 
 var (
@@ -45,6 +46,11 @@ func run() error {
 	cfg, err := platform.LoadConfig(configPath)
 	if err != nil {
 		return err
+	}
+	platform.BuildVersion, platform.BuildChannel = buildVersion, buildChannel
+	platform.BuildCommit, platform.BuildTime = buildCommit, buildTime
+	if err := platform.CleanNodeUpdateBackup(); err != nil {
+		slog.Warn("clean previous Node executable", "error", err)
 	}
 	node, err := platform.NewRuntime(cfg, statePath)
 	if err != nil {

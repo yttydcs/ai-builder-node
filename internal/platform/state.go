@@ -517,6 +517,17 @@ func (s *Store) commandResultDelivered(command Command) bool {
 	return true
 }
 
+func (s *Store) hasPendingDelivery(path string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, item := range s.data.Outbox {
+		if item.Path == path {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) acknowledgeDelivery(delivery outboxDelivery) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
