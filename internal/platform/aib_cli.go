@@ -32,7 +32,7 @@ Usage:
   aib session read ID [--view turns|result|events] [--from N --to M] [--full]
   aib session send ID --message TEXT
   aib session targets [--machine ID] [--inspect HARNESS]
-  aib session start --harness ID (--prompt TEXT | --prompt-file PATH) [--title TEXT] [--machine ID] [--cwd DIR] [--model ID] [--option key=val]... [--watch=true|false]
+  aib session start --harness ID (--prompt TEXT | --prompt-file PATH) [--title TEXT] [--machine ID] [--cwd DIR] [--model ID] [--option key=val]... [--watch=true|false] [--task-key KEY]
   aib session watch ID
   aib session wait ID [--timeout 20s]
   aib session answer ID --request ID --option ID
@@ -67,7 +67,8 @@ Usage:
   aib script cancel RUN_ID
   aib event sources [--project ID | --personal]
   aib event create-source --name NAME [--project ID | --personal]
-  aib event emit SOURCE_ID --summary TEXT [--payload-file PATH] [--dedup-key KEY]
+  aib event emit SOURCE_ID --summary TEXT [--payload-file PATH] [--dedup-key KEY] [--severity warning|error|critical]
+  aib event route --key KEY --title TEXT --summary TEXT [--severity warning|error|critical] [--details-file PATH]
   aib event read EVENT_ID
   aib event subscribe SOURCE_ID --target-kind KIND --target ID [--config-file PATH]
   aib event deliveries [--source ID] [--event ID] [--subscription ID]

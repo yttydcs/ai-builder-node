@@ -34,6 +34,7 @@ func runAIBSessionM2(ctx context.Context, action string, args []string, in io.Re
 	var id, machine, harness, inspect, cwd, title, model, prompt, promptFile, request, option string
 	var options aibOptions
 	watch := true
+	var taskKey string
 	var worktree, syncUncommitted bool
 	timeout := 20 * time.Second
 	switch action {
@@ -49,6 +50,7 @@ func runAIBSessionM2(ctx context.Context, action string, args []string, in io.Re
 		f.StringVar(&cwd, "cwd", "", "working directory (defaults to scoped inheritance)")
 		f.StringVar(&model, "model", "", "native model ID")
 		f.Var(&options, "option", "native config key=val; repeat for multiple options")
+		f.StringVar(&taskKey, "task-key", "", "stable task key for delegation retries")
 		f.BoolVar(&worktree, "worktree", false, "isolate this session in a Git worktree")
 		f.BoolVar(&syncUncommitted, "sync-uncommitted", false, "transfer local git diff HEAD into a new worktree")
 		f.BoolVar(&watch, "watch", true, "wake the parent when the child stops or needs permission")
@@ -146,7 +148,14 @@ func runAIBSessionM2(ctx context.Context, action string, args []string, in io.Re
 			}
 			worktree = true
 		}
-		body = map[string]any{"worktree": worktree, "uncommittedPatch": patch, "harnessId": harness, "prompt": prompt, "title": title, "machineId": machine, "cwd": cwd, "modelId": model, "configOptions": options, "watch": watch}
+		start := map[string]any{"worktree": worktree, "uncommittedPatch": patch, "harnessId": harness, "prompt": prompt, "title": title, "machineId": machine, "cwd": cwd, "modelId": model, "configOptions": options, "watch": watch}
+		if taskKey != "" {
+			if !aibRouteKey.MatchString(taskKey) {
+				return errors.New("--task-key must contain 1 to 120 letters, digits, or one of _ . : / -")
+			}
+			start["taskKey"] = taskKey
+		}
+		body = start
 	case "wait":
 		if timeout < 0 || timeout > 60*time.Second {
 			return errors.New("timeout must be between 0s and 60s")

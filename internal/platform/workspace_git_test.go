@@ -479,3 +479,21 @@ func TestM3GitHarnessPeer(t *testing.T) {
 	}
 	os.Exit(0)
 }
+
+func TestUnattendedWorktreeFallbackChecksParentGit(t *testing.T) {
+	root := t.TempDir()
+	plain := filepath.Join(root, "plain")
+	repo := filepath.Join(root, "tracked")
+	subdir := filepath.Join(repo, "nested")
+	for _, dir := range []string{plain, subdir, filepath.Join(repo, ".git")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := checkOutsideGitWorktree(plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkOutsideGitWorktree(subdir); err == nil {
+		t.Fatal("unattended fallback would open a subdirectory of a Git checkout")
+	}
+}

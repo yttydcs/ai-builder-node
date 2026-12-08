@@ -612,6 +612,21 @@ func (r *Runtime) gitRepos(ctx context.Context, cwd string) ([]string, error) {
 	return repos, err
 }
 
+var errWorktreeRequiresGit = errors.New("worktree requires a Git repository")
+
+func checkOutsideGitWorktree(cwd string) error {
+	for dir := cwd; ; dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return errors.New("unattended delegation inside a Git checkout requires the repository root as cwd")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if dir == filepath.Dir(dir) {
+			return nil
+		}
+	}
+}
+
 func (r *Runtime) createWorktree(c Command) (worktreeDir, worktreeBranch string, resultErr error) {
 	if !safeID.MatchString(c.SessionID) {
 		return "", "", errors.New("invalid worktree session ID")
@@ -677,7 +692,7 @@ func (r *Runtime) createWorktree(c Command) (worktreeDir, worktreeBranch string,
 		return "", "", err
 	}
 	if len(repos) == 0 {
-		return "", "", errors.New("worktree requires a Git repository")
+		return "", "", errWorktreeRequiresGit
 	}
 	if _, err := r.gitDirectory(filepath.Dir(target)); err != nil {
 		return "", "", err

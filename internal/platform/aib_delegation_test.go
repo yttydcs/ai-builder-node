@@ -50,7 +50,7 @@ func TestAIBM2SessionCommands(t *testing.T) {
 	}{
 		{[]string{"targets"}, "GET", "/api/v1/runtime/targets", nil},
 		{[]string{"targets", "--machine", "machine_two", "--inspect", "pi", "--format", "json"}, "GET", "/api/v1/runtime/targets?inspectHarnessId=pi&machineId=machine_two", nil},
-		{[]string{"start", "--harness", "pi", "--prompt", "Build it"}, "POST", "/api/v1/runtime/sessions/start", map[string]any{"harnessId": "pi", "prompt": "Build it", "watch": true}},
+		{[]string{"start", "--harness", "pi", "--prompt", "Build it", "--task-key", "build-check"}, "POST", "/api/v1/runtime/sessions/start", map[string]any{"harnessId": "pi", "prompt": "Build it", "watch": true, "taskKey": "build-check"}},
 		{[]string{"start", "--harness", "pi", "--prompt-file", promptFile, "--machine", "machine_two", "--model", "real-model", "--cwd", "/work/project", "--title", "Review", "--option", "thinking=high", "--option", "mode=review", "--watch=false"}, "POST", "/api/v1/runtime/sessions/start", map[string]any{"prompt": "Task from file", "watch": false, "modelId": "real-model", "cwd": "/work/project", "title": "Review"}},
 		{[]string{"start", "--harness", "pi", "--prompt-file", "-"}, "POST", "/api/v1/runtime/sessions/start", map[string]any{"prompt": "stdin prompt"}},
 		{[]string{"watch", "session_child"}, "POST", "/api/v1/runtime/sessions/session_child/watch", nil},

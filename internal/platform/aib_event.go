@@ -8,18 +8,23 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var aibRouteKey = regexp.MustCompile(`^[A-Za-z0-9_.:/-]{1,120}$`)
 
 func runAIBEvent(ctx context.Context, domain, action string, args []string, in io.Reader, out io.Writer) error {
 	fs := flag.NewFlagSet("aib "+domain+" "+action, flag.ContinueOnError)
 	fs.SetOutput(out)
 	format := fs.String("format", "compact", "compact or json output")
 	var id, project, name, description, summary, sender, eventType, dedup, payload, kind, target, options, keyword, text, subject, to, source, event, subscription string
+	var title, routeKey, severity string
 	var personal, disabled bool
 	var limit int
 	switch domain + " " + action {
+	case "event route":
 	case "event sources", "event create-source", "message channels":
 		fs.StringVar(&project, "project", "", "project ID (defaults to AIB_PROJECT_ID)")
 		fs.BoolVar(&personal, "personal", false, "use personal scope")
@@ -42,7 +47,14 @@ func runAIBEvent(ctx context.Context, domain, action string, args []string, in i
 			fs.StringVar(&keyword, "keyword", "", "require keyword in the event")
 			fs.BoolVar(&disabled, "disabled", false, "create a disabled subscription")
 		}
+	case "event route":
+		fs.StringVar(&routeKey, "key", "", "routing topic")
+		fs.StringVar(&title, "title", "", "event title")
+		fs.StringVar(&summary, "summary", "", "event summary")
+		fs.StringVar(&payload, "details-file", "", "JSON details file or - for stdin")
+		fs.StringVar(&severity, "severity", "", "warning, error or critical")
 	case "event emit":
+		fs.StringVar(&severity, "severity", "", "warning, error or critical")
 		fs.StringVar(&summary, "summary", "", "event summary")
 		fs.StringVar(&sender, "sender", "", "sender label")
 		fs.StringVar(&eventType, "event-type", "", "event type")
@@ -104,6 +116,16 @@ func runAIBEvent(ctx context.Context, domain, action string, args []string, in i
 			body["scope"], body["name"], body["description"] = scope, name, description
 			query = nil
 		}
+	case "event route":
+		id, prefix = os.Getenv("AIB_SESSION_ID"), "session_"
+		if strings.TrimSpace(routeKey) == "" || strings.TrimSpace(title) == "" || strings.TrimSpace(summary) == "" {
+			return errors.New("--key, --title and --summary are required")
+		}
+		if !aibRouteKey.MatchString(routeKey) {
+			return errors.New("--key must contain 1 to 120 letters, digits, or one of _ . : / -")
+		}
+		method, path = "POST", "/sessions/"+id+"/messages/emit"
+		body["eventType"], body["routeKey"], body["title"], body["summary"] = "agent.route", routeKey, title, summary
 	case "event emit":
 		prefix = "evsrc_"
 		if strings.TrimSpace(summary) == "" {
@@ -171,6 +193,14 @@ func runAIBEvent(ctx context.Context, domain, action string, args []string, in i
 	if prefix != "" && !aibScriptID(id, prefix) {
 		return errors.New("a valid " + prefix + " ID is required")
 	}
+	if severity != "" {
+		switch severity {
+		case "warning", "error", "critical":
+			body["severity"] = severity
+		default:
+			return errors.New("--severity must be warning, error or critical")
+		}
+	}
 	if payload != "" {
 		raw, err := aibScriptFile(payload, in)
 		if err != nil {
@@ -179,7 +209,15 @@ func runAIBEvent(ctx context.Context, domain, action string, args []string, in i
 		if !json.Valid(raw) {
 			return errors.New("payload file must contain valid JSON")
 		}
-		body["payload"] = json.RawMessage(raw)
+		key := "payload"
+		if action == "route" {
+			var details map[string]any
+			if json.Unmarshal(raw, &details) != nil || details == nil {
+				return errors.New("--details-file must contain a JSON object")
+			}
+			key = "details"
+		}
+		body[key] = json.RawMessage(raw)
 	}
 	if len(query) > 0 {
 		path += "?" + query.Encode()

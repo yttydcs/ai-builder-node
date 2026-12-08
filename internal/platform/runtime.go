@@ -172,7 +172,7 @@ func (r *Runtime) machinePayload() map[string]any {
 		}
 		hs[i].Capabilities.Inspect = hs[i].Available
 	}
-	return map[string]any{"name": r.cfg.Name, "controllerUrl": r.cfg.ControllerURL, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": "1", "instanceId": r.instance, "capacity": settings.Capacity, "settingsVersion": settings.SettingsVersion, "machineSettings": true, "resources": collector.snapshot(), "roots": r.cfg.Roots, "harnesses": hs, "activeSessionIds": ids, "sessionConfig": true, "catalogProbe": true, "resourceSync": true, "accountSync": true, "workspaceProbe": true, "aibRuntime": true, "cloudSkills": true, "scriptExecution": true, "nodeStorage": true, "storage": r.storageReport()}
+	return map[string]any{"name": r.cfg.Name, "controllerUrl": r.cfg.ControllerURL, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": "1", "instanceId": r.instance, "capacity": settings.Capacity, "settingsVersion": settings.SettingsVersion, "machineSettings": true, "resources": collector.snapshot(), "roots": r.cfg.Roots, "harnesses": hs, "activeSessionIds": ids, "sessionConfig": true, "catalogProbe": true, "resourceSync": true, "accountSync": true, "workspaceProbe": true, "worktreeIfGit": true, "aibRuntime": true, "cloudSkills": true, "scriptExecution": true, "nodeStorage": true, "storage": r.storageReport()}
 }
 func (r *Runtime) refreshProfile(profile HarnessConfig) {
 	found := r.probe([]HarnessConfig{profile})
@@ -754,7 +754,7 @@ func payloadKeys(p map[string]any, allowed ...string) error {
 func (r *Runtime) open(c Command) error { return r.openWithConfig(c, nil) }
 
 func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error {
-	if err := payloadKeys(c.Payload, "harnessId", "cwd", "title", "resumeSessionId", "suppressReplay", "projectId", "scopeCwd", "modelId", "configOptions", "runtimeEndpoint", "sessionToken", "worktree", "locationMode", "repoManifest", "gitCredential", "gitCredentials", "uncommittedPatch", "autoApprove", "resetAutoApprove", "persistArchive", "restoreArchive", "archiveWorktreeSource"); err != nil {
+	if err := payloadKeys(c.Payload, "harnessId", "cwd", "title", "resumeSessionId", "suppressReplay", "projectId", "scopeCwd", "modelId", "configOptions", "runtimeEndpoint", "sessionToken", "worktree", "worktreeIfGit", "locationMode", "repoManifest", "gitCredential", "gitCredentials", "uncommittedPatch", "autoApprove", "resetAutoApprove", "persistArchive", "restoreArchive", "archiveWorktreeSource"); err != nil {
 		return err
 	}
 	if value, ok := c.Payload["autoApprove"]; ok {
@@ -772,7 +772,7 @@ func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error
 			return errors.New("suppressReplay must be a boolean")
 		}
 	}
-	for _, key := range []string{"persistArchive", "restoreArchive"} {
+	for _, key := range []string{"persistArchive", "restoreArchive", "worktreeIfGit"} {
 		if value, exists := c.Payload[key]; exists {
 			if _, ok := value.(bool); !ok {
 				return errors.New(key + " must be a boolean")
@@ -898,13 +898,22 @@ func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error
 		}
 	}
 	if boolValue(c.Payload, "worktree") && resume == "" {
-		var branch string
-		cwd, branch, err = r.createWorktree(c)
-		if err != nil {
+		worktreeDir, branch, err := r.createWorktree(c)
+		switch {
+		case errors.Is(err, errWorktreeRequiresGit) && boolValue(c.Payload, "worktreeIfGit") && stringValue(c.Payload, "locationMode") != "managed":
+			if err := checkOutsideGitWorktree(cwd); err != nil {
+				return err
+			}
+			if err := r.emit(c.SessionID, "worktree_not_needed", "", nil); err != nil {
+				return err
+			}
+		case err != nil:
 			return err
-		}
-		if err := r.emit(c.SessionID, "worktree_ready", "", map[string]any{"cwd": cwd, "branch": branch}); err != nil {
-			return err
+		default:
+			cwd = worktreeDir
+			if err := r.emit(c.SessionID, "worktree_ready", "", map[string]any{"cwd": cwd, "branch": branch}); err != nil {
+				return err
+			}
 		}
 	}
 	ctx, cancel := context.WithCancel(r.ctx)

@@ -457,15 +457,15 @@ func TestNegotiatedResumeSurvivesRestartWithProfileBinding(t *testing.T) {
 }
 
 func TestMachineAndHeartbeatPayloadIncludeControllerURL(t *testing.T) {
-	cfg := Config{ControllerURL: "https://reachable.example:24443", Name: "origin-test", Roots: []string{t.TempDir()}, Capacity: 1, Harnesses: []HarnessConfig{corePeer(t, "acp-peer")}}
+	cfg := Config{ControllerURL: "https://reachable.example.test:24443", Name: "origin-test", Roots: []string{t.TempDir()}, Capacity: 1, Harnesses: []HarnessConfig{corePeer(t, "acp-peer")}}
 	r, err := NewRuntime(cfg, filepath.Join(t.TempDir(), "state.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.store.Close()
 	for _, payload := range []map[string]any{r.machinePayload(), r.heartbeatPayload()} {
-		if payload["workspaceProbe"] != true || payload["aibRuntime"] != true {
-			t.Fatal("M1 capabilities were not advertised")
+		if payload["workspaceProbe"] != true || payload["aibRuntime"] != true || payload["worktreeIfGit"] != true {
+			t.Fatal("Node workspace and conditional worktree capabilities were not advertised")
 		}
 		if payload["controllerUrl"] != cfg.ControllerURL {
 			t.Fatal("machine payload did not report the exact configured Controller URL")

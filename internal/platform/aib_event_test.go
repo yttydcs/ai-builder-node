@@ -21,6 +21,8 @@ func TestAIBEventAndMessageWire(t *testing.T) {
 		{"sources", []string{"event", "sources"}, "/event-sources", map[string]string{"scope": "project", "projectId": "project_demo"}, ""},
 		{"create", []string{"event", "create-source", "--personal", "--name", "Notifications"}, "/event-sources", nil, `{"description":"","name":"Notifications","scope":"personal"}`},
 		{"emit", []string{"event", "emit", "evsrc_demo", "--summary", "hello", "--payload-file", "-", "--dedup-key", "key"}, "/event-sources/evsrc_demo/emit", nil, `{"dedupKey":"key","eventType":"","payload":{"count":2},"sender":"","summary":"hello"}`},
+		{"route", []string{"event", "route", "--key", "frontend", "--title", "Investigate", "--summary", "Build failed", "--details-file", "-", "--severity", "error"}, "/sessions/session_demo/messages/emit", nil, `{"details":{"count":2},"eventType":"agent.route","routeKey":"frontend","severity":"error","summary":"Build failed","title":"Investigate"}`},
+		{"severity", []string{"event", "emit", "evsrc_demo", "--summary", "Warning", "--severity", "warning"}, "/event-sources/evsrc_demo/emit", nil, `{"dedupKey":"","eventType":"","sender":"","severity":"warning","summary":"Warning"}`},
 		{"read", []string{"event", "read", "evt_demo"}, "/events/evt_demo", nil, ""},
 		{"subscribe", []string{"event", "subscribe", "evsrc_demo", "--target-kind", "table", "--target", "tbl_demo", "--config-file", "-", "--keyword", "ok"}, "/event-sources/evsrc_demo/subscriptions", nil, `{"columnMappings":[{"columnId":"Title","jsonPath":"$.summary"}],"filter":{"keyword":"ok"},"tableMode":"append","targetId":"tbl_demo","targetKind":"table"}`},
 		{"deliveries", []string{"event", "deliveries", "--source", "evsrc_demo", "--event", "evt_demo", "--subscription", "sub_demo", "--limit", "5"}, "/event-deliveries", map[string]string{"sourceId": "evsrc_demo", "eventId": "evt_demo", "subscriptionId": "sub_demo", "limit": "5"}, ""},
@@ -58,6 +60,7 @@ func TestAIBEventAndMessageWire(t *testing.T) {
 			t.Setenv("AIB_SESSION_TOKEN", "asrun_fixture")
 			t.Setenv("AIB_RUNTIME_ENDPOINT", server.URL)
 			t.Setenv("AIB_PROJECT_ID", "project_demo")
+			t.Setenv("AIB_SESSION_ID", "session_demo")
 			input := `{"count":2}`
 			if tc.name == "subscribe" {
 				input = `{"tableMode":"append","columnMappings":[{"columnId":"Title","jsonPath":"$.summary"}]}`
@@ -72,6 +75,8 @@ func TestAIBEventAndMessageWire(t *testing.T) {
 
 func TestAIBEventRejectsInvalidArguments(t *testing.T) {
 	for _, args := range [][]string{
+		{"event", "route", "--key", "frontend", "--title", "Missing summary"},
+		{"event", "emit", "evsrc_demo", "--summary", "bad", "--severity", "info"},
 		{"event", "emit", "../evsrc_demo", "--summary", "bad"},
 		{"event", "subscribe", "evsrc_demo", "--target-kind", "script", "--target", "tbl_demo"},
 		{"message", "send", "ch_demo", "--payload-file", "-"},
