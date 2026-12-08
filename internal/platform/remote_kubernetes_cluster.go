@@ -225,6 +225,21 @@ func runKubernetesClusterOperation(ctx context.Context, r RemoteRequest) (json.R
 		if external && apierrors.IsNotFound(err) {
 			return nil, remoteError("PVC_NOT_FOUND", "The specified existing workspace PVC does not exist")
 		}
+		if err == nil && !external &&
+			claim.Labels["aib.io/cluster-machine-id"] == p.ClusterMachineID &&
+			claim.Labels["app.kubernetes.io/managed-by"] == "ai-builder" &&
+			claim.Status.Phase == corev1.ClaimPending &&
+			claim.Spec.VolumeName == "" &&
+			!slices.Contains(claim.Spec.AccessModes, mode) {
+			// Replace an unbound managed PVC whose access mode cannot bind (e.g.
+			// legacy RWX PVC on local-path when migrating to shared RWO).
+			uid := claim.UID
+			if delErr := k.core.PersistentVolumeClaims(p.Namespace).Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); delErr == nil || apierrors.IsNotFound(delErr) {
+				claim, err = k.core.PersistentVolumeClaims(p.Namespace).Get(ctx, name, metav1.GetOptions{})
+			} else if !apierrors.IsConflict(delErr) {
+				return nil, kubeError(delErr, true)
+			}
+		}
 		if apierrors.IsNotFound(err) {
 			claim = &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"app.kubernetes.io/managed-by": "ai-builder", "aib.io/cluster-machine-id": p.ClusterMachineID}}, Spec: corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{mode}, Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: *resource.NewQuantity(int64(p.StorageSizeGiB)<<30, resource.BinarySI)}}}}
 			if p.StorageClassName != "" {

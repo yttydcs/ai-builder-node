@@ -258,6 +258,52 @@ func TestRemoteKubernetesClusterSharedRWOPVCPodAffinity(t *testing.T) {
 	}
 }
 
+func TestRemoteKubernetesClusterReplacesPendingManagedRWXPVCWithRWO(t *testing.T) {
+	api := newClusterKubeAPI()
+	grant, _ := fakeKubeGrant(t, api.serve)
+	// Seed an unbound Pending RWX PVC owned by this cluster machine.
+	pvcKey := "/api/v1/namespaces/agents/persistentvolumeclaims/aib-ws-machine-migrate"
+	api.objects[pvcKey] = json.RawMessage(`{
+		"apiVersion":"v1","kind":"PersistentVolumeClaim",
+		"metadata":{"name":"aib-ws-machine-migrate","uid":"old-rwx-uid","labels":{"app.kubernetes.io/managed-by":"ai-builder","aib.io/cluster-machine-id":"machine_migrate"}},
+		"spec":{"accessModes":["ReadWriteMany"],"resources":{"requests":{"storage":"40Gi"}}},
+		"status":{"phase":"Pending"}
+	}`)
+	spec := &RemoteClusterPodSpec{
+		ClusterMachineID:           "machine_migrate",
+		WorkerID:                   "w-mig-1",
+		PodName:                    "aib-worker-w-mig-1",
+		Namespace:                  "agents",
+		Image:                      "worker:fixture",
+		ImagePullPolicy:            "IfNotPresent",
+		ControllerURL:              "http://controller.invalid:24000",
+		EnrollmentToken:            "enroll_synthetic",
+		WorkspaceStorage:           "pvc",
+		WorkspaceStorageAccessMode: "rwo",
+		StorageSizeGiB:             40,
+		SharedWorkspace:            true,
+	}
+	if _, err := runKubernetesClusterOperation(context.Background(), RemoteRequest{
+		RemoteGrant: grant,
+		Kind:        "kubernetes_cluster_ensure_pod",
+		ClusterPod:  spec,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	api.mu.Lock()
+	var pvc corev1.PersistentVolumeClaim
+	_ = json.Unmarshal(api.objects[pvcKey], &pvc)
+	deleted := api.deleted["PersistentVolumeClaim"]
+	created := api.created["PersistentVolumeClaim"]
+	api.mu.Unlock()
+	if deleted != 1 || created != 1 {
+		t.Fatalf("expected Pending RWX PVC to be replaced once, deleted=%d created=%d", deleted, created)
+	}
+	if len(pvc.Spec.AccessModes) != 1 || pvc.Spec.AccessModes[0] != corev1.ReadWriteOnce {
+		t.Fatalf("expected recreated ReadWriteOnce PVC, got %v", pvc.Spec.AccessModes)
+	}
+}
+
 func TestRemoteKubernetesNodeLifecycle(t *testing.T) {
 	api := newClusterKubeAPI()
 	grant, _ := fakeKubeGrant(t, api.serve)
