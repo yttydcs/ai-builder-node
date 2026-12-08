@@ -57,8 +57,17 @@ func workspaceCommand(kind string) bool {
 	return false
 }
 
+func workspaceCommandTimeout(c Command) time.Duration {
+	if c.Type == "workspace_prepare" && c.Payload["repoManifest"] != nil {
+		if manifest, err := parseRepoManifest(c.Payload["repoManifest"]); err == nil {
+			return managedSyncTimeout(len(manifest.Subrepos))
+		}
+	}
+	return 90 * time.Second
+}
+
 func (r *Runtime) runWorkspace(c Command) map[string]any {
-	ctx, cancel := context.WithTimeout(r.ctx, 90*time.Second)
+	ctx, cancel := context.WithTimeout(r.ctx, workspaceCommandTimeout(c))
 	defer cancel()
 	r.gitMu.Lock()
 	defer r.gitMu.Unlock()

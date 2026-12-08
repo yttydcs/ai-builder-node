@@ -103,4 +103,14 @@ func TestGitAuthPoolIsolationAndCleanup(t *testing.T) {
 	if got := managedSyncTimeout(100); got != 15*time.Minute {
 		t.Fatalf("timeout(100) = %v, want 15m cap", got)
 	}
+	if got := workspaceCommandTimeout(Command{Type: "workspace_diff"}); got != 90*time.Second {
+		t.Fatalf("workspace_diff timeout = %v, want 90s", got)
+	}
+	subrepos := make([]repoEntry, 24)
+	for i := range subrepos {
+		subrepos[i] = repoEntry{RelPath: "repo/r", RemoteURL: "https://example.test/r.git"}
+	}
+	if got := workspaceCommandTimeout(Command{Type: "workspace_prepare", Payload: map[string]any{"repoManifest": repoManifest{Subrepos: subrepos}}}); got != 14*time.Minute {
+		t.Fatalf("workspace_prepare(24) timeout = %v, want 14m", got)
+	}
 }
