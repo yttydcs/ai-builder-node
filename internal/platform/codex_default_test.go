@@ -53,8 +53,11 @@ func TestCodexCatalogDefaultFromEffectiveConfiguration(t *testing.T) {
 				if defaultCount != 0 || result.Catalog != nil || len(result.ConfigOptions) != 0 || !strings.Contains(warnings, test.wantWarning) {
 					t.Fatalf("unknown default was invented or its warning was lost: %#v", result)
 				}
-			} else if defaultCount != 1 || result.Catalog == nil || result.Catalog.ModelID != test.wantDefault || len(result.ConfigOptions) != 1 || warnings != "" {
-				t.Fatalf("effective default settings were not attached: %#v", result)
+			} else {
+				defaults := configCurrentValues(result.ConfigOptions)
+				if defaultCount != 1 || result.Catalog == nil || result.Catalog.ModelID != test.wantDefault || len(result.ConfigOptions) != 2 || defaults["reasoning_effort"] == "" || defaults["permission_mode"] != "workspace_write" || warnings != "" {
+					t.Fatalf("effective default settings were not attached: catalog=%+v, defaultCount=%d, options=%+v, warnings=%q", result.Catalog, defaultCount, result.ConfigOptions, warnings)
+				}
 			}
 			reads := 0
 			for _, call := range catalogCalls(t, cwd) {

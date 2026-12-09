@@ -143,13 +143,17 @@ func TestAutoApproveCodexPeer(t *testing.T) {
 		switch stringValue(m, "method") {
 		case "initialize":
 			reply(map[string]any{})
+		case "config/read":
+			reply(map[string]any{"config": map[string]any{"model": "fixture-model"}})
+		case "model/list":
+			reply(map[string]any{"data": []any{map[string]any{"model": "fixture-model", "isDefault": true}}})
 		case "thread/read":
 			cwd, _ := os.Getwd()
 			reply(map[string]any{"thread": map[string]any{"id": "thread", "cwd": cwd}})
 		case "thread/start", "thread/resume":
 			opened = p
 			cwd, _ := os.Getwd()
-			reply(map[string]any{"thread": map[string]any{"id": "thread", "cwd": cwd}})
+			reply(map[string]any{"thread": map[string]any{"id": "thread", "cwd": cwd}, "model": "fixture-model"})
 		case "turn/start":
 			reply(map[string]any{"turn": map[string]any{"id": "turn"}})
 			raw, _ := json.Marshal(map[string]any{"open": opened, "turn": p})
@@ -225,6 +229,148 @@ func TestCodexAutoApprovePublicSchema(t *testing.T) {
 			check("on-request", "workspaceWrite")
 		}
 	}
+}
+
+func TestCodexPermissionModePublicSchema(t *testing.T) {
+	for _, tc := range []struct {
+		mode, policy, sandbox, sandboxType string
+		autoApprove                        bool
+	}{
+		{"read_only", "on-request", "read-only", "readOnly", false},
+		{"workspace_write", "on-request", "workspace-write", "workspaceWrite", false},
+		{"full_access", "never", "danger-full-access", "dangerFullAccess", false},
+		{"read_only", "on-request", "read-only", "readOnly", true},
+	} {
+		for _, resume := range []string{"", "thread"} {
+			name := fmt.Sprintf("%s/autoApprove=%t/resume=%t", tc.mode, tc.autoApprove, resume != "")
+			t.Run(name, func(t *testing.T) {
+				c, sink := newCodexPermissionPeer(t)
+				ctx := nativeContext(t)
+				if err := c.Configure(SessionOptions{
+					ConfigOptions: map[string]string{"permission_mode": tc.mode},
+					AutoApprove:   tc.autoApprove, SuppressReplay: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := c.Open(ctx, resume); err != nil {
+					t.Fatal(err)
+				}
+				var confirmed NativeConfigResult
+				done, err := c.startInput(ctx, PromptInput{Text: "echo", ConfigOptions: map[string]string{}}, true, &confirmed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				opened, turn := codexPermissionCalls(t, sink)
+				if opened["approvalPolicy"] != tc.policy || opened["sandbox"] != tc.sandbox || opened["sandboxPolicy"] != nil {
+					t.Fatal(opened)
+				}
+				if turn["approvalPolicy"] != tc.policy || objectValue(turn, "sandboxPolicy")["type"] != tc.sandboxType || turn["sandbox"] != nil {
+					t.Fatal(turn)
+				}
+				if confirmed.State != "confirmed" || confirmed.ConfigOptions["permission_mode"] != tc.mode {
+					t.Fatal(confirmed)
+				}
+			})
+		}
+	}
+}
+
+func TestCodexPermissionModeSurvivesModelFallback(t *testing.T) {
+	for _, tc := range []struct{ mode, policy, sandbox, sandboxType string }{
+		{"read_only", "on-request", "read-only", "readOnly"},
+		{"", "never", "danger-full-access", "dangerFullAccess"},
+	} {
+		t.Run(tc.sandbox, func(t *testing.T) {
+			c, sink := newCodexPermissionPeer(t)
+			ctx := nativeContext(t)
+			options := SessionOptions{ModelID: "missing-model", AutoApprove: true}
+			if tc.mode != "" {
+				options.ConfigOptions = map[string]string{"permission_mode": tc.mode}
+			}
+			if err := c.Configure(options); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := c.Open(ctx, ""); err != nil {
+				t.Fatal(err)
+			}
+			checkFallback := func() {
+				t.Helper()
+				fallback := c.takeModelFallback()
+				if fallback == nil || fallback.actual.State != "confirmed" || fallback.actual.ModelID != "fixture-model" || fallback.actual.ConfigOptions["permission_mode"] != tc.mode {
+					t.Fatalf("unexpected fallback: %#v", fallback)
+				}
+			}
+			checkFallback()
+			done, err := c.StartConfiguredMessage(ctx, "echo", "missing-model", nil, map[string]string{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			checkFallback()
+			opened, turn := codexPermissionCalls(t, sink)
+			if opened["approvalPolicy"] != tc.policy || opened["sandbox"] != tc.sandbox || turn["approvalPolicy"] != tc.policy || objectValue(turn, "sandboxPolicy")["type"] != tc.sandboxType {
+				t.Fatal(opened, turn)
+			}
+		})
+	}
+}
+
+func TestCodexPermissionModeChangesOnTurn(t *testing.T) {
+	c, sink := newCodexPermissionPeer(t)
+	ctx := nativeContext(t)
+	if err := c.Configure(SessionOptions{ModelID: "fixture-model", AutoApprove: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.Open(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	done, err := c.StartConfiguredMessage(ctx, "echo", "", nil, map[string]string{"permission_mode": "read_only"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.StartConfiguredMessage(ctx, "echo", "missing-model", nil, map[string]string{"permission_mode": "unknown"}); err == nil {
+		t.Fatal("accepted an invalid permission mode during model fallback")
+	}
+	if err := c.Prompt(ctx, "echo again"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		opened, turn := codexPermissionCalls(t, sink)
+		if opened["sandbox"] != "danger-full-access" || turn["approvalPolicy"] != "on-request" || objectValue(turn, "sandboxPolicy")["type"] != "readOnly" {
+			t.Fatal(opened, turn)
+		}
+	}
+}
+
+func newCodexPermissionPeer(t *testing.T) (*Codex, *nativeSink) {
+	t.Helper()
+	sink := newNativeSink()
+	profile := nativeProfile(t, "auto-approve-codex")
+	profile.Args = []string{"-test.run=^TestAutoApproveCodexPeer$", "--", "auto-approve-codex"}
+	adapter, err := NewCodex(profile, t.TempDir(), sink.emit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := adapter.(*Codex)
+	t.Cleanup(func() { _ = c.Close() })
+	return c, sink
+}
+
+func codexPermissionCalls(t *testing.T, sink *nativeSink) (map[string]any, map[string]any) {
+	t.Helper()
+	var got map[string]any
+	if err := json.Unmarshal([]byte(sink.wait(t, "assistant_delta").text), &got); err != nil {
+		t.Fatal(err)
+	}
+	return objectValue(got, "open"), objectValue(got, "turn")
 }
 
 func TestRuntimeAutoApproveCommands(t *testing.T) {

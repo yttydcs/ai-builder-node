@@ -209,6 +209,19 @@ func readCodexThreadList(ctx context.Context, wire *Wire, cwd string, limit int,
 	return page, nil
 }
 
+const codexPermissionMode = "permission_mode"
+
+func codexPermissionOption() NativeConfigOption {
+	return NativeConfigOption{
+		ID: codexPermissionMode, Name: "权限模式", Category: "mode", Type: "select", CurrentValue: "workspace_write",
+		Options: []NativeConfigValue{
+			{Value: "read_only", Name: "只读", Description: "只读沙箱，仅查看与分析代码，不修改文件"},
+			{Value: "workspace_write", Name: "请求批准", Description: "工作区可写，编辑外部文件或敏感命令时请求批准"},
+			{Value: "full_access", Name: "完全访问", Description: "完全访问权限，可不受限制访问文件与网络且无需审批"},
+		},
+	}
+}
+
 func readCodexModels(ctx context.Context, wire *Wire) ([]NativeModel, error) {
 	models := []NativeModel{}
 	seen := map[string]bool{}
@@ -244,10 +257,11 @@ func readCodexModels(ctx context.Context, wire *Wire) ([]NativeModel, error) {
 					options = append(options, NativeConfigValue{Value: value, Name: value, Description: nativeDescription(stringValue(entry, "description"), 1200)})
 				}
 			}
-			native := NativeModel{ConfigOptions: []NativeConfigOption{}, ID: id, Name: name, Description: nativeDescription(stringValue(model, "description"), 1200), IsDefault: boolValue(model, "isDefault"), Hidden: boolValue(model, "hidden")}
+			native := NativeModel{ID: id, Name: name, Description: nativeDescription(stringValue(model, "description"), 1200), IsDefault: boolValue(model, "isDefault"), Hidden: boolValue(model, "hidden")}
 			if len(options) > 0 {
 				native.ConfigOptions = []NativeConfigOption{{ID: "reasoning_effort", Name: "Reasoning", Category: "thought_level", Type: "select", CurrentValue: stringValue(model, "defaultReasoningEffort"), Options: options}}
 			}
+			native.ConfigOptions = append(native.ConfigOptions, codexPermissionOption())
 			models = append(models, native)
 			seen[id] = true
 			if len(models) > 4096 {
@@ -276,6 +290,14 @@ func (c *Codex) turnConfig(ctx context.Context, modelID string, selected map[str
 }
 
 func (c *Codex) codexModelOptions(ctx context.Context, modelID string, selected map[string]string, tolerate bool) (string, map[string]string, []string, error) {
+	if mode, provided := selected[codexPermissionMode]; provided {
+		if mode == "" {
+			selected = cloneSelections(selected)
+			delete(selected, codexPermissionMode)
+		} else if _, ok := codexPermissionModes[mode]; !ok {
+			return "", nil, nil, fmt.Errorf("invalid Codex permission_mode %q: choose read_only, workspace_write, or full_access", mode)
+		}
+	}
 	if modelID == "" && len(selected) == 0 {
 		return "", selected, nil, nil
 	}
@@ -302,7 +324,7 @@ func (c *Codex) codexModelOptions(ctx context.Context, modelID string, selected 
 		options := selected
 		var dropped []string
 		if tolerate {
-			options, dropped = compatibleModelOptions(model.ConfigOptions, selected, "reasoning_effort")
+			options, dropped = compatibleModelOptions(model.ConfigOptions, selected, "reasoning_effort", codexPermissionMode)
 		}
 		if err := validateConfigSelection(model.ConfigOptions, options); err != nil {
 			return "", nil, nil, err
@@ -321,7 +343,7 @@ func (c *Codex) codexModelOptions(ctx context.Context, modelID string, selected 
 	return "", nil, nil, unavailableModel("selected model is not present in the native model catalog")
 }
 
-func (c *Codex) fallbackConfig(ctx context.Context, rejected string) (NativeConfigResult, error) {
+func (c *Codex) fallbackConfig(ctx context.Context, rejected, permissionMode string) (NativeConfigResult, error) {
 	models, err := readCodexModels(ctx, c.wire)
 	if err != nil {
 		return NativeConfigResult{}, err
@@ -330,10 +352,10 @@ func (c *Codex) fallbackConfig(ctx context.Context, rejected string) (NativeConf
 	if !ok {
 		return NativeConfigResult{}, unavailableModel("Codex advertised no alternative model")
 	}
-	return confirmedNativeConfig(model.ID, configCurrentValues(model.ConfigOptions)), nil
+	return codexModelDefaults(model, permissionMode), nil
 }
 
-func (c *Codex) defaultConfig(ctx context.Context, reportedModel string) (NativeConfigResult, error) {
+func (c *Codex) defaultConfig(ctx context.Context, reportedModel, permissionMode string) (NativeConfigResult, error) {
 	models, err := readCodexModels(ctx, c.wire)
 	if err != nil {
 		return NativeConfigResult{}, err
@@ -346,10 +368,20 @@ func (c *Codex) defaultConfig(ctx context.Context, reportedModel string) (Native
 	}
 	for _, model := range models {
 		if model.ID == reportedModel {
-			return confirmedNativeConfig(model.ID, configCurrentValues(model.ConfigOptions)), nil
+			return codexModelDefaults(model, permissionMode), nil
 		}
 	}
 	return NativeConfigResult{}, errors.New("Codex did not confirm its native default model")
+}
+
+func codexModelDefaults(model NativeModel, permissionMode string) NativeConfigResult {
+	values := configCurrentValues(model.ConfigOptions)
+	// The catalog default only initializes the picker. Model fallback must preserve session permissions.
+	delete(values, codexPermissionMode)
+	if permissionMode != "" {
+		values[codexPermissionMode] = permissionMode
+	}
+	return confirmedNativeConfig(model.ID, values)
 }
 
 func readCodexSkills(ctx context.Context, wire *Wire, cwd string) ([]InputToken, map[string]map[string]any, error) {

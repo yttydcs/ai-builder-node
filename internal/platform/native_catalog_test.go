@@ -255,7 +255,12 @@ func TestNativeCatalogPeer(t *testing.T) {
 				}
 				isDefault := i == 0 && !strings.HasSuffix(mode, "codex-default-no-recommendation") ||
 					i == 123 && strings.HasSuffix(mode, "codex-default-multiple-recommendations")
-				models = append(models, map[string]any{"model": fmt.Sprintf("m%d", i), "displayName": fmt.Sprintf("Model %d", i), "hidden": i == 123, "isDefault": isDefault, "supportedReasoningEfforts": []any{map[string]any{"reasoningEffort": effort, "description": "Fixture only"}}, "defaultReasoningEffort": effort})
+				entry := map[string]any{"model": fmt.Sprintf("m%d", i), "displayName": fmt.Sprintf("Model %d", i), "hidden": i == 123, "isDefault": isDefault}
+				if i != 124 {
+					entry["supportedReasoningEfforts"] = []any{map[string]any{"reasoningEffort": effort, "description": "Fixture only"}}
+					entry["defaultReasoningEffort"] = effort
+				}
+				models = append(models, entry)
 			}
 			data["data"] = models
 			if start == 0 || strings.HasSuffix(mode, "loop") {
@@ -430,6 +435,29 @@ func TestNativeCatalogCodexPaginationAndHidden(t *testing.T) {
 	}
 	if result.Catalog.ModelID != "m123" || result.ConfigOptions[0].Options[0].Value != "native-deep" {
 		t.Fatal("native per-model reasoning metadata missing")
+	}
+	wantModes := []NativeConfigValue{
+		{Value: "read_only", Name: "只读", Description: "只读沙箱，仅查看与分析代码，不修改文件"},
+		{Value: "workspace_write", Name: "请求批准", Description: "工作区可写，编辑外部文件或敏感命令时请求批准"},
+		{Value: "full_access", Name: "完全访问", Description: "完全访问权限，可不受限制访问文件与网络且无需审批"},
+	}
+	checkPermission := func(options []NativeConfigOption) {
+		t.Helper()
+		idx := slices.IndexFunc(options, func(option NativeConfigOption) bool { return option.ID == "permission_mode" })
+		if idx == -1 {
+			t.Fatalf("permission mode missing: %#v", options)
+		}
+		mode := options[idx]
+		if mode.Name != "权限模式" || mode.Category != "mode" || mode.Type != "select" || mode.CurrentValue != "workspace_write" || !slices.Equal(mode.Options, wantModes) {
+			t.Fatalf("unexpected permission mode: %#v", mode)
+		}
+	}
+	checkPermission(result.ConfigOptions)
+	for _, model := range result.Models {
+		checkPermission(model.ConfigOptions)
+	}
+	if options := result.Models[124].ConfigOptions; len(options) != 1 || options[0].ID != "permission_mode" {
+		t.Fatalf("unexpected options without reasoning: %#v", options)
 	}
 	pages := 0
 	for _, call := range catalogCalls(t, cwd) {

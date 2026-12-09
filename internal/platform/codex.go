@@ -37,6 +37,33 @@ type codexPermission struct {
 	published chan struct{}
 }
 
+type codexPermissionSettings struct {
+	approvalPolicy string
+	sandbox        string
+	sandboxType    string
+}
+
+var codexPermissionModes = map[string]codexPermissionSettings{
+	"read_only":       {"on-request", "read-only", "readOnly"},
+	"workspace_write": {"on-request", "workspace-write", "workspaceWrite"},
+	"full_access":     {"never", "danger-full-access", "dangerFullAccess"},
+}
+
+func (c *Codex) permissionSettings(mode string) codexPermissionSettings {
+	if mode != "" {
+		return codexPermissionModes[mode]
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.autoApprove {
+		return codexPermissionModes["full_access"]
+	}
+	if c.hadAutoApprove {
+		return codexPermissionModes["workspace_write"]
+	}
+	return codexPermissionSettings{}
+}
+
 func NewCodex(profile HarnessConfig, cwd string, emit Emit) (Adapter, error) {
 	if emit == nil {
 		return nil, errors.New("Codex event sink is required")
@@ -73,13 +100,14 @@ func (c *Codex) Open(ctx context.Context, resumeID string) (string, Capabilities
 	}
 	method := "thread/start"
 	requestedModel := c.options.ModelID
+	permissionMode := c.options.ConfigOptions[codexPermissionMode]
 	effective, choices, dropped, err := c.turnConfig(ctx, requestedModel, c.options.ConfigOptions)
 	fallback := requestedModel != "" && modelUnavailable(err)
 	if err != nil && !fallback {
 		return fail(err)
 	}
 	if fallback {
-		actual, err := c.fallbackConfig(ctx, requestedModel)
+		actual, err := c.fallbackConfig(ctx, requestedModel, permissionMode)
 		if err != nil {
 			return fail(err)
 		}
@@ -88,15 +116,10 @@ func (c *Codex) Open(ctx context.Context, resumeID string) (string, Capabilities
 		c.options.ConfigOptions = choices
 	}
 	params := map[string]any{"cwd": c.cwd}
-	c.mu.Lock()
-	if c.autoApprove {
-		params["approvalPolicy"] = "never"
-		params["sandbox"] = "danger-full-access"
-	} else if c.hadAutoApprove {
-		params["approvalPolicy"] = "on-request"
-		params["sandbox"] = "workspace-write"
+	if settings := c.permissionSettings(permissionMode); settings.approvalPolicy != "" {
+		params["approvalPolicy"] = settings.approvalPolicy
+		params["sandbox"] = settings.sandbox
 	}
-	c.mu.Unlock()
 	if c.options.ModelID != "" {
 		params["model"] = c.options.ModelID
 	}
@@ -124,7 +147,7 @@ func (c *Codex) Open(ctx context.Context, resumeID string) (string, Capabilities
 			}
 			requestedModel, _ = codexEffectiveDefaultModel(ctx, w, c.cwd, models)
 		}
-		actual, fallbackErr := c.fallbackConfig(ctx, requestedModel)
+		actual, fallbackErr := c.fallbackConfig(ctx, requestedModel, permissionMode)
 		if fallbackErr != nil {
 			return fail(fallbackErr)
 		}
@@ -143,7 +166,7 @@ func (c *Codex) Open(ctx context.Context, resumeID string) (string, Capabilities
 		if actualModel == "" || (c.options.ModelID != "" && actualModel != c.options.ModelID) || (effective != "" && !fallback && actualModel != effective) {
 			return fail(errors.New("Codex did not confirm the requested fallback model"))
 		}
-		actual := codexEffectiveConfig(actualModel, result)
+		actual := codexEffectiveConfig(actualModel, permissionMode, result)
 		if actual.State != "confirmed" {
 			return fail(errors.New("Codex returned invalid fallback settings"))
 		}
@@ -243,7 +266,7 @@ func (c *Codex) retryDefaultInput(ctx context.Context, prompt PromptInput) (<-ch
 		rejected = c.options.ModelID
 		c.mu.Unlock()
 	}
-	actual, err := c.fallbackConfig(ctx, rejected)
+	actual, err := c.fallbackConfig(ctx, rejected, prompt.ConfigOptions[codexPermissionMode])
 	if err != nil {
 		return nil, err
 	}
@@ -259,9 +282,9 @@ func (c *Codex) retryDefaultInput(ctx context.Context, prompt PromptInput) (<-ch
 	return done, err
 }
 
-// An accepted turn confirms an explicit model. Only values reported by the
-// native response can confirm its effective effort.
-func codexEffectiveConfig(model string, response map[string]any) NativeConfigResult {
+// An accepted request confirms its explicit permission override. The effective
+// effort still requires a value reported by the native response.
+func codexEffectiveConfig(model, permissionMode string, response map[string]any) NativeConfigResult {
 	turn := objectValue(response, "turn")
 	if reported := stringValue(response, "model"); reported != "" {
 		model = reported
@@ -272,10 +295,18 @@ func codexEffectiveConfig(model string, response map[string]any) NativeConfigRes
 	if effort == "" {
 		effort = stringValue(turn, "reasoningEffort")
 	}
-	if validConfigIdentity(effort) {
-		return confirmedNativeConfig(model, map[string]string{"reasoning_effort": effort})
+	confirmedEffort := validConfigIdentity(effort)
+	if !confirmedEffort && permissionMode == "" {
+		return confirmedNativeConfig(model, nil)
 	}
-	return confirmedNativeConfig(model, nil)
+	choices := map[string]string{}
+	if confirmedEffort {
+		choices["reasoning_effort"] = effort
+	}
+	if permissionMode != "" {
+		choices[codexPermissionMode] = permissionMode
+	}
+	return confirmedNativeConfig(model, choices)
 }
 
 func (c *Codex) startInput(ctx context.Context, prompt PromptInput, allowModelFallback bool, confirmation *NativeConfigResult) (<-chan error, error) {
@@ -299,6 +330,12 @@ func (c *Codex) startInput(ctx context.Context, prompt PromptInput, allowModelFa
 	c.turnID = ""
 	c.earlyTurns = map[string]error{}
 	w, id := c.wire, c.nativeID
+	if selected == nil {
+		selected = cloneSelections(c.options.ConfigOptions)
+	} else if mode := c.options.ConfigOptions[codexPermissionMode]; selected[codexPermissionMode] == "" && mode != "" {
+		selected = cloneSelections(selected)
+		selected[codexPermissionMode] = mode
+	}
 	c.mu.Unlock()
 	cleanup := func() {
 		c.mu.Lock()
@@ -310,16 +347,12 @@ func (c *Codex) startInput(ctx context.Context, prompt PromptInput, allowModelFa
 		c.mu.Unlock()
 	}
 	submitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	if selected == nil {
-		c.mu.Lock()
-		selected = cloneSelections(c.options.ConfigOptions)
-		c.mu.Unlock()
-	}
 	requestedModel := modelID
+	permissionMode := selected[codexPermissionMode]
 	effective, selected, dropped, err := c.turnConfig(submitCtx, modelID, selected)
 	fallback := allowModelFallback && requestedModel != "" && modelUnavailable(err)
 	if fallback {
-		actual, defaultErr := c.fallbackConfig(submitCtx, requestedModel)
+		actual, defaultErr := c.fallbackConfig(submitCtx, requestedModel, permissionMode)
 		err = defaultErr
 		effective, modelID, selected = actual.ModelID, actual.ModelID, actual.ConfigOptions
 	}
@@ -336,15 +369,10 @@ func (c *Codex) startInput(ctx context.Context, prompt PromptInput, allowModelFa
 	}
 	input = append(codexAttachmentInput(c.cwd, prompt), input[1:]...)
 	params := map[string]any{"threadId": id, "input": input}
-	c.mu.Lock()
-	if c.autoApprove {
-		params["approvalPolicy"] = "never"
-		params["sandboxPolicy"] = map[string]any{"type": "dangerFullAccess"}
-	} else if c.hadAutoApprove {
-		params["approvalPolicy"] = "on-request"
-		params["sandboxPolicy"] = map[string]any{"type": "workspaceWrite"}
+	if settings := c.permissionSettings(permissionMode); settings.approvalPolicy != "" {
+		params["approvalPolicy"] = settings.approvalPolicy
+		params["sandboxPolicy"] = map[string]any{"type": settings.sandboxType}
 	}
-	c.mu.Unlock()
 	if modelID != "" {
 		params["model"] = modelID
 	}
@@ -359,7 +387,7 @@ func (c *Codex) startInput(ctx context.Context, prompt PromptInput, allowModelFa
 			dropped = append(dropped, "reasoning_effort")
 		}
 		rejectedEffort := selected["reasoning_effort"]
-		actual, defaultErr := c.defaultConfig(submitCtx, effective)
+		actual, defaultErr := c.defaultConfig(submitCtx, effective, permissionMode)
 		if defaultErr != nil {
 			err = defaultErr
 		} else {
@@ -390,7 +418,7 @@ func (c *Codex) startInput(ctx context.Context, prompt PromptInput, allowModelFa
 		cleanup()
 		return nil, errors.New("Codex did not return the active turn ID")
 	}
-	actual := codexEffectiveConfig(effective, result)
+	actual := codexEffectiveConfig(effective, permissionMode, result)
 	if confirmation != nil {
 		*confirmation = actual
 	}
