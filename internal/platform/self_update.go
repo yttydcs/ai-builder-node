@@ -125,6 +125,10 @@ func validUpdateVersion(version string) bool {
 }
 
 func (c *Client) downloadNodeUpdate(ctx context.Context, update selfUpdatePayload, file *os.File) error {
+	// Verify Ed25519 signature before making any HTTP request or writing to disk.
+	if err := verifyNodeUpdateSignature(update); err != nil {
+		return err
+	}
 	id, token := c.store.Credentials()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/machines/"+id+"/node-releases/"+update.version+"/binary/"+update.platform, nil)
 	if err != nil {
@@ -154,9 +158,6 @@ func (c *Client) downloadNodeUpdate(ctx context.Context, update selfUpdatePayloa
 	}
 	if hex.EncodeToString(hash.Sum(nil)) != update.checksum {
 		return errors.New("Node update download SHA-256 does not match")
-	}
-	if err := verifyNodeUpdateSignature(update); err != nil {
-		return err
 	}
 	return file.Sync()
 }
@@ -220,6 +221,9 @@ func (r *Runtime) nodeUpdateBusy() bool {
 }
 
 func (r *Runtime) installNodeUpdate(ctx context.Context, exe string, update selfUpdatePayload) error {
+	if err := verifyNodeUpdateSignature(update); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	busy := r.updating || update.guardIdle && r.nodeUpdateBusy()
 	r.mu.Unlock()

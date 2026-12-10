@@ -287,4 +287,32 @@ func TestNodeUpdateEd25519SignatureVerification(t *testing.T) {
 	if err := verifyNodeUpdateSignature(badSig); err == nil {
 		t.Fatal("expected invalid signature to be rejected")
 	}
+
+	// 5. downloadNodeUpdate rejects invalid signature BEFORE issuing any HTTP request.
+	hit := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "state.json"), srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Enroll("machine-sig", "node-fixture-token"); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(srv.URL, store)
+	tmpFile, err := os.CreateTemp(t.TempDir(), "ota-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tmpFile.Close()
+	if err := client.downloadNodeUpdate(context.Background(), badSig, tmpFile); err == nil {
+		t.Fatal("expected downloadNodeUpdate to reject forged signature")
+	}
+	if hit {
+		t.Fatal("downloadNodeUpdate must reject invalid signature before making any HTTP download request")
+	}
 }
