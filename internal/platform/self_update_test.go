@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -235,5 +238,53 @@ func TestNodeSelfUpdateAcknowledgesBeforeRestart(t *testing.T) {
 	case <-restart:
 	case <-time.After(3 * time.Second):
 		t.Fatal("restart was not requested after result acknowledgement")
+	}
+}
+
+func TestNodeUpdateEd25519SignatureVerification(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	t.Setenv("AI_BUILDER_OTA_PUBLIC_KEY", pubHex)
+
+	checksum := fmt.Sprintf("%x", sha256.Sum256([]byte("signed-node-binary")))
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+	size := int64(18)
+	msg := canonicalOTASignMessage("v2.1.0", platform, checksum, size)
+	sig := hex.EncodeToString(ed25519.Sign(priv, msg))
+
+	// 1. Valid Ed25519 signature succeeds.
+	update, err := parseSelfUpdate(map[string]any{
+		"version": "v2.1.0", "os": runtime.GOOS, "arch": runtime.GOARCH,
+		"sha256": checksum, "size": float64(size), "requireIdle": true, "force": false, "signature": sig,
+	})
+	if err != nil {
+		t.Fatalf("parseSelfUpdate valid signature: %v", err)
+	}
+	if err := verifyNodeUpdateSignature(update); err != nil {
+		t.Fatalf("verifyNodeUpdateSignature valid: %v", err)
+	}
+
+	// 2. Unsigned update is rejected when a public key is configured.
+	unsigned := update
+	unsigned.signature = ""
+	if err := verifyNodeUpdateSignature(unsigned); err == nil {
+		t.Fatal("expected unsigned update to be rejected when release public key is set")
+	}
+
+	// 3. Tampered version/checksum binding is rejected.
+	tampered := update
+	tampered.version = "v2.1.1"
+	if err := verifyNodeUpdateSignature(tampered); err == nil {
+		t.Fatal("expected tampered version signature to be rejected")
+	}
+
+	// 4. Tampered signature bytes are rejected.
+	badSig := update
+	badSig.signature = strings.Repeat("00", ed25519.SignatureSize)
+	if err := verifyNodeUpdateSignature(badSig); err == nil {
+		t.Fatal("expected invalid signature to be rejected")
 	}
 }

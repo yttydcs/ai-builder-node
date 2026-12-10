@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -22,6 +24,9 @@ var (
 	BuildChannel = "dev"
 	BuildCommit  string
 	BuildTime    string
+	// ReleasePublicKeyHex may be injected via -ldflags at build time to enforce
+	// offline Ed25519 signature verification on every OTA self_update binary.
+	ReleasePublicKeyHex string
 )
 
 const maxNodeUpdateSize = 128 << 20
@@ -47,15 +52,25 @@ type selfUpdatePayload struct {
 	version   string
 	platform  string
 	checksum  string
+	signature string
 	size      int64
 	guardIdle bool
 }
 
 func parseSelfUpdate(payload map[string]any) (selfUpdatePayload, error) {
-	if err := payloadKeys(payload, "version", "os", "arch", "sha256", "size", "requireIdle", "force"); err != nil {
+	if err := payloadKeys(payload, "version", "os", "arch", "sha256", "size", "requireIdle", "force", "signature"); err != nil {
 		return selfUpdatePayload{}, err
 	}
 	version, checksum := stringValue(payload, "version"), stringValue(payload, "sha256")
+	signature := strings.ToLower(strings.TrimSpace(stringValue(payload, "signature")))
+	if signature != "" {
+		if len(signature) != ed25519.SignatureSize*2 {
+			return selfUpdatePayload{}, errors.New("invalid self_update Ed25519 signature format")
+		}
+		if _, err := hex.DecodeString(signature); err != nil {
+			return selfUpdatePayload{}, errors.New("invalid self_update Ed25519 signature hex")
+		}
+	}
 	size, sizeOK := payload["size"].(float64)
 	requireIdle, idleOK := payload["requireIdle"].(bool)
 	force, forceOK := payload["force"].(bool)
@@ -68,7 +83,41 @@ func parseSelfUpdate(payload map[string]any) (selfUpdatePayload, error) {
 		return selfUpdatePayload{}, errors.New("self_update binary platform does not match this Node")
 	}
 	return selfUpdatePayload{version: version, platform: osName + "/" + arch, checksum: strings.ToLower(checksum),
-		size: int64(size), guardIdle: requireIdle && !force}, nil
+		signature: signature, size: int64(size), guardIdle: requireIdle && !force}, nil
+}
+
+func canonicalOTASignMessage(version, platform, checksum string, size int64) []byte {
+	return []byte("ai-builder-node-ota-v1\n" + version + "\n" + platform + "\n" + strings.ToLower(checksum) + "\n" + strconv.FormatInt(size, 10) + "\n")
+}
+
+func verifyNodeUpdateSignature(update selfUpdatePayload) error {
+	pubHex := strings.ToLower(strings.TrimSpace(os.Getenv("AI_BUILDER_OTA_PUBLIC_KEY")))
+	if pubHex == "" {
+		pubHex = strings.ToLower(strings.TrimSpace(ReleasePublicKeyHex))
+	}
+	requireSigned := strings.EqualFold(strings.TrimSpace(os.Getenv("AI_BUILDER_REQUIRE_SIGNED_OTA")), "true") || pubHex != ""
+	if !requireSigned {
+		return nil
+	}
+	if pubHex == "" {
+		return errors.New("OTA signature verification is required, but no Ed25519 release public key is configured")
+	}
+	pubBytes, err := hex.DecodeString(pubHex)
+	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+		return errors.New("invalid Ed25519 release public key")
+	}
+	if update.signature == "" {
+		return errors.New("refusing unsigned Node OTA update: missing Ed25519 signature")
+	}
+	sigBytes, err := hex.DecodeString(update.signature)
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		return errors.New("invalid Node OTA Ed25519 signature")
+	}
+	msg := canonicalOTASignMessage(update.version, update.platform, update.checksum, update.size)
+	if !ed25519.Verify(ed25519.PublicKey(pubBytes), msg, sigBytes) {
+		return errors.New("Node OTA Ed25519 signature verification failed")
+	}
+	return nil
 }
 
 func validUpdateVersion(version string) bool {
@@ -105,6 +154,9 @@ func (c *Client) downloadNodeUpdate(ctx context.Context, update selfUpdatePayloa
 	}
 	if hex.EncodeToString(hash.Sum(nil)) != update.checksum {
 		return errors.New("Node update download SHA-256 does not match")
+	}
+	if err := verifyNodeUpdateSignature(update); err != nil {
+		return err
 	}
 	return file.Sync()
 }
