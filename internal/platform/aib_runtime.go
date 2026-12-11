@@ -66,8 +66,15 @@ func prepareAIB(statePath string) (string, error) {
 	return target, nil
 }
 func (r *Runtime) runtimeProfile(profile HarnessConfig, c Command) (HarnessConfig, error) {
+	caseID, err := commandCaseID(c)
+	if err != nil {
+		return profile, err
+	}
 	endpoint, token := stringValue(c.Payload, "runtimeEndpoint"), stringValue(c.Payload, "sessionToken")
 	if endpoint == "" && token == "" {
+		if caseID != "" {
+			return profile, errors.New("case runtime requires a Controller endpoint and session token")
+		}
 		return profile, nil
 	}
 	u, err := url.Parse(endpoint)
@@ -80,6 +87,9 @@ func (r *Runtime) runtimeProfile(profile HarnessConfig, c Command) (HarnessConfi
 		"AIB_CLI_PATH":         r.aibPath,
 		"AIB_SESSION_ID":       c.SessionID,
 		"AIB_PROJECT_ID":       stringValue(c.Payload, "projectId"),
+	}
+	if caseID != "" {
+		profile.runtimeEnv["AIB_CASE_ID"] = caseID
 	}
 	if r.store != nil {
 		profile.runtimeEnv["AIB_SKILL_CACHE_DIR"] = cloudSkillStoragePath(r.store.path)

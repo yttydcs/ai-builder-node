@@ -39,6 +39,10 @@ Usage:
   aib session wait ID [--timeout 20s]
   aib session answer ID --request ID --option ID
   aib session cancel ID
+  aib case list [--project ID | --personal] [--status STATUS] [--format compact|json]
+  aib case show CASE_ID [--format compact|json]
+  aib case report [--case CASE_ID] --outcome OUTCOME --summary TEXT [--branch BRANCH] [--commit SHA] [--modified-file PATH]... [--evidence-file PATH] [--findings-file PATH] [--format compact|json]
+  aib case handoff --title TEXT [--objective TEXT] [--protocol software-change/v1|incident-recovery/v1] [--gate-command CMD] [--format compact|json]
   aib skill list
   aib skill pull SLUG_OR_ID [--dest DIR]
   aib file list [--project ID | --personal]
@@ -242,18 +246,24 @@ func (c *aibClient) openBody(ctx context.Context, method, path, contentType stri
 	return response, nil
 }
 
+const aibResponseLimit int64 = 1 << 20
+
 func (c *aibClient) request(ctx context.Context, method, path string, body any) (json.RawMessage, *http.Response, error) {
+	return c.requestWithLimit(ctx, method, path, body, aibResponseLimit)
+}
+
+func (c *aibClient) requestWithLimit(ctx context.Context, method, path string, body any, limit int64) (json.RawMessage, *http.Response, error) {
 	response, err := c.open(ctx, method, path, body)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer response.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+	raw, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
 		return nil, response, err
 	}
-	if len(raw) > 1<<20 {
-		return nil, response, errors.New("API response exceeds 1 MiB")
+	if int64(len(raw)) > limit {
+		return nil, response, fmt.Errorf("API response exceeds %d MiB", limit>>20)
 	}
 
 	if !json.Valid(raw) {
@@ -289,7 +299,7 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 		return runAIBGitCredential(ctx, args, in, out)
 	}
 	action := ""
-	if domain == "memory" || domain == "session" || domain == "auth" || domain == "skill" || domain == "device" || domain == "file" || domain == "table" || domain == "script" || domain == "event" || domain == "message" {
+	if domain == "memory" || domain == "session" || domain == "auth" || domain == "skill" || domain == "device" || domain == "file" || domain == "table" || domain == "script" || domain == "event" || domain == "message" || domain == "case" {
 		if len(args) == 0 {
 			return errors.New("missing subcommand; run aib --help")
 		}
@@ -302,6 +312,9 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 	}
 	if domain == "event" || domain == "message" {
 		return runAIBEvent(ctx, domain, action, args, in, out)
+	}
+	if domain == "case" {
+		return runAIBCase(ctx, action, args, in, out)
 	}
 	if domain == "script" {
 		return runAIBScript(ctx, action, args, in, out)

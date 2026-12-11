@@ -923,6 +923,11 @@ func (r *Runtime) createWorktree(c Command) (worktreeDir, worktreeBranch string,
 			resultErr = errors.Join(resultErr, removeErr, branchErr)
 		}
 	}()
+	ref := stringValue(c.Payload, "caseGitRef")
+	sharedBranch := ref != "" && !caseCommit(ref)
+	if sharedBranch {
+		ref = "refs/heads/" + strings.TrimPrefix(ref, "refs/heads/")
+	}
 	for _, repo := range repos {
 		rel, _ := filepath.Rel(source, repo)
 		dest := filepath.Join(target, rel)
@@ -931,7 +936,20 @@ func (r *Runtime) createWorktree(c Command) (worktreeDir, worktreeBranch string,
 				return "", "", err
 			}
 		}
-		if _, err := runGit(ctx, repo, nil, nil, "worktree", "add", "-B", branch, dest, "HEAD"); err != nil {
+		start := "HEAD"
+		if sharedBranch && len(repos) > 1 {
+			_, err := runGit(ctx, repo, nil, nil, "show-ref", "--verify", "--quiet", ref)
+			var exit *exec.ExitError
+			switch {
+			case err == nil:
+				start = ref
+			case !errors.As(err, &exit) || exit.ExitCode() != 1:
+				return "", "", err
+			}
+		} else if ref != "" && (rel == "." || len(repos) == 1) {
+			start = ref
+		}
+		if _, err := runGit(ctx, repo, nil, nil, "worktree", "add", "-B", branch, dest, start); err != nil {
 			return "", "", err
 		}
 		created = append(created, dest)
@@ -955,7 +973,7 @@ func (r *Runtime) cleanupGitWorktree(c Command) error {
 	defer r.lifecycleMu.Unlock()
 	r.gitMu.Lock()
 	defer r.gitMu.Unlock()
-	if err := payloadKeys(c.Payload, "cwd", "branch", "force"); err != nil {
+	if err := payloadKeys(c.Payload, "cwd", "branch", "force", "keepBranch"); err != nil {
 		return err
 	}
 	branch := stringValue(c.Payload, "branch")
@@ -1057,7 +1075,7 @@ func (r *Runtime) cleanupGitWorktree(c Command) error {
 		if err != nil {
 			return err
 		}
-		if strings.TrimSpace(branches) != "" {
+		if strings.TrimSpace(branches) != "" && !boolValue(c.Payload, "keepBranch") {
 			if _, err := runGit(ctx, filepath.Dir(commons[repo]), nil, nil, "--git-dir", commons[repo], "branch", "-D", branch); err != nil {
 				return err
 			}
@@ -1078,13 +1096,16 @@ type GitDiffFile struct {
 	Deletions int    `json:"deletions"`
 }
 type GitDiff struct {
-	Cwd       string        `json:"cwd"`
-	IsGitRepo bool          `json:"isGitRepo"`
-	Branch    string        `json:"branch"`
-	Worktree  bool          `json:"worktree"`
-	Files     []GitDiffFile `json:"files"`
-	Diff      string        `json:"diff"`
-	Truncated bool          `json:"truncated"`
+	CandidateCommit       string        `json:"candidateCommit,omitempty"`
+	BaselineChanges       *[]string     `json:"baselineChanges,omitempty"`
+	ReportedBaselineFiles *[]string     `json:"reportedBaselineFiles,omitempty"`
+	Cwd                   string        `json:"cwd"`
+	IsGitRepo             bool          `json:"isGitRepo"`
+	Branch                string        `json:"branch"`
+	Worktree              bool          `json:"worktree"`
+	Files                 []GitDiffFile `json:"files"`
+	Diff                  string        `json:"diff"`
+	Truncated             bool          `json:"truncated"`
 }
 
 type gitDiffBuffer struct {
@@ -1145,6 +1166,9 @@ func appendUntrackedFileDiff(repo, name string, diff *gitDiffBuffer) int {
 }
 
 func (r *Runtime) gitDiff(c Command) (GitDiff, error) {
+	if _, ok := c.Payload["caseBases"]; ok {
+		return r.caseGitDiff(c)
+	}
 	result := GitDiff{Files: []GitDiffFile{}}
 	if err := payloadKeys(c.Payload, "cwd"); err != nil {
 		return result, err
