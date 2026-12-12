@@ -23,7 +23,7 @@ func TestAIBCaseCommands(t *testing.T) {
 	if err := os.WriteFile(evidence, []byte(`{"test":"passed"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(findings, []byte(`[{"category":"regression","claim":"Observed failure","reproduction":"go test ./..."}]`), 0600); err != nil {
+	if err := os.WriteFile(findings, []byte(`[{"path":"test.go","message":"failure"}]`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	type call struct {
@@ -55,25 +55,30 @@ func TestAIBCaseCommands(t *testing.T) {
 		}
 		return <-requests
 	}
-	if c := run("list", "--project", "project_demo", "--status", "ready"); c.path != "/api/v1/runtime/cases?projectId=project_demo&scope=project&status=ready" || c.method != "GET" {
+	if c := run("list", "--project", "project_demo", "--status", "ready"); c.path != "/api/v1/runtime/cases?scope=project&scopeId=project_demo&status=ready" || c.method != "GET" {
 		t.Fatal(c)
 	}
 	if c := run("show", "case_demo", "--format", "json"); c.path != "/api/v1/runtime/cases/case_demo" || c.method != "GET" {
 		t.Fatal(c)
 	}
-	c := run("report", "--outcome", "review_blocking", "--summary", "Observed failures", "--branch", "aib/candidate", "--commit", strings.Repeat("a", 40),
-		"--modified-file", "alpha.go", "--modified-file", "beta.go", "--evidence-file", evidence, "--findings-file", findings)
-	if c.path != "/api/v1/runtime/cases/case_demo/report" || c.method != "POST" || c.body["outcome"] != "review_blocking" ||
-		!reflect.DeepEqual(c.body["modifiedFiles"], []any{"alpha.go", "beta.go"}) || c.body["evidence"].(map[string]any)["test"] != "passed" ||
-		len(c.body["findings"].([]any)) != 1 {
+	c := run("report", "--summary", "Observed failures", "--commit", strings.Repeat("a", 40), "--findings-file", findings)
+	if len(c.body) != 3 || len(c.body["findings"].([]any)) != 1 || c.path != "/api/v1/runtime/cases/case_demo/report" {
+		t.Fatal(c)
+	}
+	if c = run("events", "case_demo", "--after-seq", "3"); c.path != "/api/v1/runtime/cases/case_demo/events?afterSeq=3" {
+		t.Fatal(c)
+	}
+	if c = run("child", "case_demo", "--file", evidence); c.path != "/api/v1/runtime/cases/case_demo/children" {
+		t.Fatal(c)
+	}
+	if c = run("delegate", "--project", "p", "--file", evidence); c.path != "/api/v1/runtime/my/case-delegations" || c.body["projectId"] != "p" {
 		t.Fatal(c)
 	}
 	t.Setenv("AIB_CASE_ID", "")
-	if c = run("report", "--outcome", "resolved", "--summary", "Recovered"); c.path != "/api/v1/runtime/cases/current/report" {
+	if c = run("report", "--summary", "Recovered"); c.path != "/api/v1/runtime/cases/current/report" {
 		t.Fatal(c)
 	}
-	if c = run("handoff", "--title", "Follow up", "--objective", "Restore", "--protocol", "incident-recovery/v1", "--gate-command", "go test ./..."); c.path != "/api/v1/runtime/cases/handoff" ||
-		c.body["sessionId"] != "session_demo" || c.body["protocol"] != "incident-recovery/v1" || c.body["gateCommand"] != "go test ./..." {
+	if c = run("handoff", "--title", "Follow up", "--objective", "Restore", "--protocol", "custom/v1"); c.body["protocolId"] != "custom/v1" || c.body["sessionId"] != nil {
 		t.Fatal(c)
 	}
 	var out bytes.Buffer
@@ -124,7 +129,7 @@ func TestAIBCaseUsesSavedSessionCredential(t *testing.T) {
 	for _, args := range [][]string{
 		{"case", "list"},
 		{"case", "show", "case_saved"},
-		{"case", "handoff", "--title", "Saved runtime"},
+		{"case", "handoff", "--title", "Saved runtime", "--protocol", "demo/v1", "--objective", "test"},
 	} {
 		if err := RunAIB(ctx, args, strings.NewReader(""), io.Discard); err != nil {
 			t.Fatal(args, err)

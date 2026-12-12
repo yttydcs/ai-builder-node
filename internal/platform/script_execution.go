@@ -24,6 +24,9 @@ const scriptLogLimit = 4 << 20
 const scriptLogTrailer = "[log truncated at 4 MiB]"
 
 type scriptLaunch struct {
+	CaseExecution   *caseExecution `json:"caseExecution,omitempty"`
+	CandidateCommit string         `json:"candidateCommit,omitempty"`
+
 	GitBootstrapProxy bool                     `json:"gitBootstrapProxy,omitempty"`
 	RunID             string                   `json:"runId"`
 	ProjectID         string                   `json:"projectId"`
@@ -290,6 +293,11 @@ func (r *Runtime) executeScript(ctx context.Context, c Command, id string, p *sc
 		}
 		return finished, nil
 	}
+	x, executionErr := executionOf(c)
+	if executionErr != nil || launch.CaseExecution == nil && x.CaseID != "" || launch.CaseExecution != nil && (*launch.CaseExecution != x || x.CaseID == "") {
+		finished.ErrorMessage = "Case execution does not match script command."
+		return finished, nil
+	}
 	if launch.RunID != id || !strings.HasPrefix(launch.SessionToken, "asrun_"+id+".") || launch.TimeoutSeconds < 1 ||
 		launch.TimeoutSeconds > 86400 || launch.Deadline.IsZero() || launch.ExecMode != "inline" && launch.ExecMode != "repo" {
 		finished.ErrorMessage = "Controller supplied invalid script launch metadata."
@@ -309,6 +317,9 @@ func (r *Runtime) executeScript(ctx context.Context, c Command, id string, p *sc
 	runCtx, stop := context.WithDeadline(ctx, deadline)
 	defer stop()
 	secrets := append(slices.Clone(launch.Secrets), launch.SessionToken, launch.GitCredential.Secret)
+	if credential != "" {
+		secrets = append(secrets, credential)
+	}
 	for _, cred := range launch.GitCredentials {
 		if cred.Secret != "" {
 			secrets = append(secrets, cred.Secret)
@@ -356,7 +367,25 @@ func (r *Runtime) executeScript(ctx context.Context, c Command, id string, p *sc
 			}
 		}
 	}()
-	if launch.ExecMode == "repo" {
+	if launch.CaseExecution != nil && launch.CandidateCommit != "" {
+		var err error
+		cwd, err = AllowedDirectory(r.cfg.Roots, launch.Cwd)
+		if err != nil {
+			return fail(err)
+		}
+		release, err := r.lockAttachedScript(runCtx, cwd)
+		if err != nil {
+			return fail(err)
+		}
+		defer release()
+		finished.CommitSHA, err = cleanHead(runCtx, cwd, "aib/case-"+x.CaseID)
+		if err != nil {
+			return fail(err)
+		}
+		if finished.CommitSHA != launch.CandidateCommit {
+			return fail(errors.New("Case script candidate changed"))
+		}
+	} else if launch.ExecMode == "repo" {
 		var err error
 		cwd, finished.CommitSHA, cleanup, err = r.prepareScriptRepo(runCtx, launch)
 		if err != nil {
@@ -475,6 +504,14 @@ running:
 	if cancelled {
 		statusForContext()
 	} else if exitErr == nil {
+		if x.CaseID != "" && launch.CandidateCommit != "" {
+			head, checkErr := cleanHead(runCtx, cwd, "aib/case-"+x.CaseID)
+			if checkErr != nil || head != launch.CandidateCommit {
+				finished.ExitCode = nil
+				finished.ErrorMessage = "Case script changed the pinned checkout."
+				return finished, nil
+			}
+		}
 		finished.Status = "succeeded"
 	} else {
 		finished.ErrorMessage = scriptErrorText(exitErr, secrets)

@@ -83,6 +83,7 @@ func archiveGitArgs(cwd string, args ...string) []string {
 }
 func archiveGit(ctx context.Context, cwd string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", archiveGitArgs(cwd, args...)...)
+	cmd.Env = gitEnvironment()
 	var output bytes.Buffer
 	cmd.Stdout = archiveLimitWriter{out: &output, limit: maxSessionArchive}
 	var diagnostic bytes.Buffer
@@ -604,6 +605,7 @@ func restoreArchiveRepo(ctx context.Context, cwd, prefix string, files map[strin
 				apply := func(options ...string) error {
 					args := archiveGitArgs(cwd, append([]string{"apply", "--binary", "--whitespace=nowarn"}, options...)...)
 					cmd := exec.CommandContext(ctx, "git", append(args, "-")...)
+					cmd.Env = gitEnvironment()
 					cmd.Stdin = bytes.NewReader(patch.data)
 					return cmd.Run()
 				}

@@ -20,6 +20,7 @@ import (
 
 type ownedSession struct {
 	caseID             string
+	execution          caseExecution
 	catalogOpenID      string
 	observationMu      sync.Mutex
 	observationHash    [32]byte
@@ -178,7 +179,7 @@ func (r *Runtime) machinePayload() map[string]any {
 		}
 		hs[i].Capabilities.Inspect = hs[i].Available
 	}
-	return map[string]any{"name": r.cfg.Name, "controllerUrl": r.cfg.ControllerURL, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": BuildVersion, "nodeChannel": BuildChannel, "nodeCommit": BuildCommit, "buildTime": BuildTime, "selfUpdateMode": r.updateMode, "selfUpdate": true, "signedSelfUpdate": true, "instanceId": r.instance, "capacity": settings.Capacity, "settingsVersion": settings.SettingsVersion, "machineSettings": true, "resources": collector.snapshot(), "roots": r.cfg.Roots, "harnesses": hs, "activeSessionIds": ids, "sessionConfig": true, "catalogProbe": true, "resourceSync": true, "accountSync": true, "workspaceProbe": true, "workspaceRuntime": true, "gitProxyRuntime": true, "worktreeIfGit": true, "aibRuntime": true, "cloudSkills": true, "scriptExecution": true, "nodeStorage": true, "storage": r.storageReport()}
+	return map[string]any{"name": r.cfg.Name, "controllerUrl": r.cfg.ControllerURL, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": BuildVersion, "nodeChannel": BuildChannel, "nodeCommit": BuildCommit, "buildTime": BuildTime, "selfUpdateMode": r.updateMode, "selfUpdate": true, "signedSelfUpdate": signedSelfUpdateEnabled(), "instanceId": r.instance, "caseExecutionVersion": 1, "capacity": settings.Capacity, "settingsVersion": settings.SettingsVersion, "machineSettings": true, "resources": collector.snapshot(), "roots": r.cfg.Roots, "harnesses": hs, "activeSessionIds": ids, "sessionConfig": true, "catalogProbe": true, "resourceSync": true, "accountSync": true, "workspaceProbe": true, "workspaceRuntime": true, "gitProxyRuntime": true, "worktreeIfGit": true, "aibRuntime": true, "cloudSkills": true, "scriptExecution": true, "nodeStorage": true, "storage": r.storageReport()}
 }
 func (r *Runtime) refreshProfile(profile HarnessConfig) {
 	found := r.probe([]HarnessConfig{profile})
@@ -391,7 +392,7 @@ func wait(ctx context.Context, d time.Duration) bool {
 func (r *Runtime) dispatch(c Command) error {
 	id, _ := r.store.Credentials()
 	validSession := safeID.MatchString(c.SessionID)
-	if c.Type == "self_update" || c.Type == "script_start" || c.Type == "script_cancel" || c.Type == "repo_sync" || c.Type == "git_diff" || c.Type == "workspace_probe" || c.Type == "workspace_files" || c.Type == "inspect" || c.Type == "inspect_cancel" || c.Type == "harness_sync" || c.Type == "machine_settings" || c.Type == "account_sync" || workspaceCommand(c.Type) {
+	if c.Type == "self_update" || c.Type == "script_start" || c.Type == "script_cancel" || c.Type == "repo_sync" || c.Type == "git_diff" || c.Type == "case_merge" || c.Type == "workspace_probe" || c.Type == "workspace_files" || c.Type == "inspect" || c.Type == "inspect_cancel" || c.Type == "harness_sync" || c.Type == "machine_settings" || c.Type == "account_sync" || workspaceCommand(c.Type) {
 		validSession = c.SessionID == ""
 	}
 	if c.MachineID != id || !safeID.MatchString(c.ID) || !validSession {
@@ -415,7 +416,7 @@ func (r *Runtime) dispatch(c Command) error {
 		queueKey = "#workspaces"
 	} else if c.Type == "repo_sync" {
 		queueKey = "#repo-sync"
-	} else if c.Type == "git_diff" {
+	} else if c.Type == "git_diff" || c.Type == "case_merge" {
 		queueKey = "#git-diff"
 	} else if c.Type == "workspace_probe" || c.Type == "workspace_files" {
 		queueKey = "#workspace-probe"
@@ -462,10 +463,16 @@ func (r *Runtime) sessionWorker(queue <-chan Command) {
 				}
 				continue
 			}
-			if c.Type == "repo_sync" || c.Type == "git_diff" {
+			if c.Type == "repo_sync" || c.Type == "git_diff" || c.Type == "case_merge" {
 				result := map[string]any{}
 				var err error
-				if c.Type == "repo_sync" {
+				if c.Type == "case_merge" || c.Type == "git_diff" && c.Payload["caseExecution"] != nil {
+					var data caseGitResult
+					data, err = r.caseGit(c)
+					if err == nil {
+						result["caseGit"] = data
+					}
+				} else if c.Type == "repo_sync" {
 					r.gitMu.Lock()
 					_, err = r.syncManaged(c)
 					r.gitMu.Unlock()
@@ -790,7 +797,7 @@ func payloadKeys(p map[string]any, allowed ...string) error {
 func (r *Runtime) open(c Command) error { return r.openWithConfig(c, nil) }
 
 func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error {
-	if err := payloadKeys(c.Payload, "harnessId", "cwd", "title", "resumeSessionId", "suppressReplay", "projectId", "scopeCwd", "modelId", "configOptions", "runtimeEndpoint", "sessionToken", "worktree", "worktreeIfGit", "locationMode", "repoManifest", "gitCredential", "gitCredentials", "gitBootstrapProxy", "gitProxyHosts", "uncommittedPatch", "autoApprove", "resetAutoApprove", "persistArchive", "restoreArchive", "restoreNativeOnly", "archiveWorktreeSource", "archiveMode", "workspace", "caseId", "caseGitRef"); err != nil {
+	if err := payloadKeys(c.Payload, "harnessId", "cwd", "title", "resumeSessionId", "suppressReplay", "projectId", "scopeCwd", "modelId", "configOptions", "runtimeEndpoint", "sessionToken", "worktree", "worktreeIfGit", "locationMode", "repoManifest", "gitCredential", "gitCredentials", "gitBootstrapProxy", "gitProxyHosts", "uncommittedPatch", "autoApprove", "resetAutoApprove", "persistArchive", "restoreArchive", "restoreNativeOnly", "archiveWorktreeSource", "archiveMode", "workspace", "caseId", "caseExecution", "caseGitRef", "caseConflictHead", "caseCandidate"); err != nil {
 		return err
 	}
 	if value, ok := c.Payload["autoApprove"]; ok {
@@ -803,9 +810,19 @@ func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error
 			return errors.New("resetAutoApprove must be a boolean")
 		}
 	}
+	execution, err := executionOf(c)
+	if err != nil {
+		return err
+	}
+	if execution.CaseID != "" {
+		c.Payload["caseId"] = execution.CaseID
+		if stringValue(c.Payload, "uncommittedPatch") != "" || boolValue(c.Payload, "worktreeIfGit") {
+			return errors.New("Case requires an isolated pinned worktree")
+		}
+	}
 	if raw, ok := c.Payload["caseGitRef"]; ok {
 		ref, ok := raw.(string)
-		if !ok || !caseWorktreeRef(ref) || stringValue(c.Payload, "caseId") == "" || !boolValue(c.Payload, "worktree") {
+		if !ok || execution.CaseID != "" && !caseCommit(ref) || !caseWorktreeRef(ref) || stringValue(c.Payload, "caseId") == "" || !boolValue(c.Payload, "worktree") {
 			return errors.New("caseGitRef requires a case worktree and a Git branch or full commit ID")
 		}
 	}
@@ -976,6 +993,17 @@ func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error
 						return err
 					}
 					data["baseCommit"] = strings.TrimSpace(base)
+					if candidate := stringValue(c.Payload, "caseCandidate"); candidate != "" {
+						if strings.TrimSpace(base) != candidate {
+							return errors.New("Case candidate changed before worktree ready")
+						}
+						data["baseCommit"] = stringValue(c.Payload, "caseGitRef")
+					}
+					if execution.CaseID != "" {
+						data["caseExecution"] = execution
+					}
+				} else if execution.CaseID != "" {
+					return errors.New("Case worktree requires one repository")
 				}
 			}
 			if err := r.emit(c.SessionID, "worktree_ready", "", data); err != nil {
@@ -988,7 +1016,7 @@ func (r *Runtime) openWithConfig(c Command, confirmed *NativeConfigResult) error
 		return err
 	}
 	ctx, cancel := context.WithCancel(r.ctx)
-	s := &ownedSession{caseID: stringValue(c.Payload, "caseId"), workspaceGrounding: grounding, archiveMode: archiveMode, catalogOpenID: c.ID, persistArchive: boolValue(c.Payload, "persistArchive"), archiveVendor: accountVendor(profile), autoApprove: boolValue(c.Payload, "autoApprove"), cancel: cancel, ctx: ctx, harnessID: profile.ID, cwd: cwd, projectID: projectID, catalogSnapshot: r.catalogSnapshot(profile)}
+	s := &ownedSession{execution: execution, caseID: stringValue(c.Payload, "caseId"), workspaceGrounding: grounding, archiveMode: archiveMode, catalogOpenID: c.ID, persistArchive: boolValue(c.Payload, "persistArchive"), archiveVendor: accountVendor(profile), autoApprove: boolValue(c.Payload, "autoApprove"), cancel: cancel, ctx: ctx, harnessID: profile.ID, cwd: cwd, projectID: projectID, catalogSnapshot: r.catalogSnapshot(profile)}
 	r.lifecycleMu.Lock()
 	r.mu.Lock()
 	if r.updating {
@@ -1188,7 +1216,7 @@ func (r *Runtime) beginPrompt(c Command) (<-chan error, error) {
 }
 
 func (r *Runtime) beginPromptWithConfig(c Command, confirmed *NativeConfigResult) (<-chan error, error) {
-	if err := payloadKeys(c.Payload, "text", "modelId", "skillIds", "cloudSkills", "configOptions", "controllerMessage", "autoApprove", "attachments", "fileReferences", "caseId"); err != nil {
+	if err := payloadKeys(c.Payload, "text", "modelId", "skillIds", "cloudSkills", "configOptions", "controllerMessage", "autoApprove", "attachments", "fileReferences", "caseExecution", "caseId"); err != nil {
 		return nil, err
 	}
 	if value, ok := c.Payload["autoApprove"]; ok {
@@ -1234,6 +1262,10 @@ func (r *Runtime) beginPromptWithConfig(c Command, confirmed *NativeConfigResult
 	if s == nil || s.closed || !s.ready {
 		r.mu.Unlock()
 		return nil, errors.New("session is not owned by this Node instance; resume native history in a new supported session")
+	}
+	if x, err := executionOf(c); err != nil || x.CaseID != "" && x != s.execution {
+		r.mu.Unlock()
+		return nil, errors.New("stale Case execution")
 	}
 	if id, err := commandCaseID(c); err != nil || id != "" && id != s.caseID {
 		r.mu.Unlock()

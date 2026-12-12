@@ -79,6 +79,7 @@ func (b *probeBuffer) String() string { return b.buf.String() }
 func probeGit(ctx context.Context, cwd string, args ...string) (string, error) {
 	base := []string{"--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.worktree=" + cwd, "-C", cwd}
 	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
+	cmd.Env = gitEnvironment()
 	var output probeBuffer
 	// File names can exceed the small metadata budget even in ordinary monorepos.
 	if len(args) > 0 && args[0] == "ls-files" {

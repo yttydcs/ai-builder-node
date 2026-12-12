@@ -32,6 +32,10 @@ func caseWorktreeRef(ref string) bool {
 }
 
 func commandCaseID(c Command) (string, error) {
+	if _, present := c.Payload["caseExecution"]; present {
+		x, err := executionOf(c)
+		return x.CaseID, err
+	}
 	raw, ok := c.Payload["caseId"]
 	if !ok {
 		return "", nil

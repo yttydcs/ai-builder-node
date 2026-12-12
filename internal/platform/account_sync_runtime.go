@@ -19,6 +19,11 @@ func decodeAccountSyncRequest(payload map[string]any) (accountSyncRequest, error
 	if decoder.Decode(&request) != nil || !safeID.MatchString(request.OperationID) || !safeID.MatchString(request.HarnessID) {
 		return request, errors.New("invalid account sync command metadata")
 	}
+	if _, present := payload["caseExecution"]; present {
+		if _, err := executionOf(Command{Payload: payload}); err != nil || request.Action != "push" || request.AccountID == "" || request.AccountVersion < 1 {
+			return request, errors.New("invalid Case account switch")
+		}
+	}
 	switch request.Action {
 	case "inspect", "pull", "push", "clear":
 	case "rollback":
@@ -81,6 +86,18 @@ func (r *Runtime) accountSync(c Command) (AccountSyncResult, error) {
 	}
 	if profile.ID == "" {
 		return AccountSyncResult{}, errors.New("Harness is not configured on this Node")
+	}
+	if request.CaseExecution != nil {
+		r.lifecycleMu.Lock()
+		defer r.lifecycleMu.Unlock()
+		r.mu.Lock()
+		for _, s := range r.sessions {
+			if !s.closed && s.harnessID == request.HarnessID {
+				r.mu.Unlock()
+				return AccountSyncResult{}, errors.New("Case account switch requires an idle harness")
+			}
+		}
+		r.mu.Unlock()
 	}
 	engine, err := r.accountSyncEngine()
 	if err != nil {

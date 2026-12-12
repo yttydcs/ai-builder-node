@@ -30,6 +30,12 @@ type clusterPeer struct {
 
 func startClusterPeer(t *testing.T) *clusterPeer {
 	t.Helper()
+	if strings.TrimSpace(os.Getenv("AIB_TEST_POSTGRES_DSN")) == "" {
+		if os.Getenv("AIB_TEST_REQUIRE_SERVICES") == "1" {
+			t.Fatal("AIB_TEST_POSTGRES_DSN is required for the Controller peer")
+		}
+		t.Skip("set AIB_TEST_POSTGRES_DSN to run the Controller peer")
+	}
 	root := t.TempDir()
 	cache, err := exec.Command("go", "env", "GOCACHE").Output()
 	if err != nil {
@@ -52,7 +58,7 @@ func startClusterPeer(t *testing.T) *clusterPeer {
 	if runtime.GOOS == "windows" {
 		binary += ".exe"
 	}
-	build := exec.Command("go", "test", "-c", "-o", binary, "./internal/agentplatform")
+	build := exec.Command("go", "test", "-c", "-o", binary, "./internal/integration/controllerpeer")
 	build.Dir = controller
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build Controller test peer: %v %s", err, out)
@@ -67,9 +73,28 @@ func startClusterPeer(t *testing.T) *clusterPeer {
 	cmd.Stdout = log
 	cmd.Stderr = log
 	if err := cmd.Start(); err != nil {
+		log.Close()
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait(); _ = log.Close() })
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	t.Cleanup(func() {
+		defer log.Close()
+		if err := os.WriteFile(ready+".stop", nil, 0600); err != nil {
+			t.Error(err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				raw, _ := os.ReadFile(log.Name())
+				t.Errorf("Controller peer: %v\n%s", err, raw)
+			}
+		case <-time.After(20 * time.Second):
+			_ = cmd.Process.Kill()
+			<-done
+			t.Error("Controller peer did not shut down cleanly")
+		}
+	})
 	peer := &clusterPeer{t: t}
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
@@ -97,7 +122,7 @@ func (p *clusterPeer) call(method, path string, body any) map[string]any {
 	req.Header.Set("X-CSRF-Token", p.csrf)
 	req.Header.Set("Origin", "http://localhost:5173")
 	req.Header.Set("X-AIBuilder-Request", "1")
-	req.Header.Set("Idempotency-Key", fmt.Sprintf("%032x", p.seq.Add(1)))
+	req.Header.Set("Idempotency-Key", fmt.Sprintf("9c833989-b977-44fd-8861-%012x", p.seq.Add(1)))
 	req.Header.Set("Content-Type", "application/json")
 	if path == "/test/clock" {
 		req.Header.Set("Authorization", "Bearer "+clusterPeerProof)
@@ -158,6 +183,16 @@ func clusterCommands(t *testing.T, c *Client, kind string) []Command {
 	}
 	return out
 }
+func waitClusterCommands(t *testing.T, c *Client, kind string) []Command {
+	t.Helper()
+	var commands []Command
+	clusterWait(t, "Node command "+kind, func() bool {
+		commands = clusterCommands(t, c, kind)
+		return len(commands) > 0
+	})
+	return commands
+}
+
 func clusterAck(t *testing.T, c *Client, cmd Command, body any) {
 	t.Helper()
 	id, token := c.store.Credentials()
@@ -175,7 +210,14 @@ func clusterEvent(t *testing.T, c *Client, session, kind string, data map[string
 }
 func clusterPush(t *testing.T, c *Client) string {
 	t.Helper()
-	commands := clusterCommands(t, c, "account_sync")
+	var commands []Command
+	clusterWait(t, "account synchronization before open", func() bool {
+		if len(clusterCommands(t, c, "open")) != 0 {
+			t.Fatal("open raced account push")
+		}
+		commands = clusterCommands(t, c, "account_sync")
+		return len(commands) > 0
+	})
 	if len(commands) != 1 {
 		t.Fatalf("expected one credential push, got %d", len(commands))
 	}
@@ -285,7 +327,7 @@ func TestLogicalClusterRealRelayAutoscaleArchiveRecovery(t *testing.T) {
 			t.Fatal("concurrent workers leased the same account")
 		}
 		leased[account] = true
-		opens := clusterCommands(t, worker, "open")
+		opens := waitClusterCommands(t, worker, "open")
 		if len(opens) != 1 || !boolValue(opens[0].Payload, "persistArchive") {
 			t.Fatal("cluster open/archive contract")
 		}
@@ -293,7 +335,7 @@ func TestLogicalClusterRealRelayAutoscaleArchiveRecovery(t *testing.T) {
 		sessionClients[open.SessionID] = worker
 		clusterAck(t, worker, open, map[string]any{"ok": true})
 		clusterEvent(t, worker, open.SessionID, "native_session", map[string]any{"nativeSessionId": "native-" + open.SessionID})
-		messages := clusterCommands(t, worker, "message")
+		messages := waitClusterCommands(t, worker, "message")
 		if len(messages) != 1 || messages[0].Payload["fileReferences"] == nil {
 			t.Fatal("queued first message/reference lost")
 		}
@@ -328,7 +370,7 @@ func TestLogicalClusterRealRelayAutoscaleArchiveRecovery(t *testing.T) {
 	p.call("POST", "/test/clock", map[string]any{"seconds": 61})
 	p.call("POST", "/api/v1/machines/"+cluster+"/reconcile", map[string]any{})
 	for _, worker := range workers {
-		commands := clusterCommands(t, worker, "reclaim")
+		commands := waitClusterCommands(t, worker, "reclaim")
 		if len(commands) != 1 {
 			t.Fatal("idle scale-down did not wait for reclaim")
 		}
@@ -347,7 +389,7 @@ func TestLogicalClusterRealRelayAutoscaleArchiveRecovery(t *testing.T) {
 	secret := api.workers()[0]
 	replacement := clusterWorkerClient(t, p, string(secret.Data["AI_BUILDER_ENROLLMENT_TOKEN"]), secret.Name)
 	_ = clusterPush(t, replacement)
-	opens := clusterCommands(t, replacement, "open")
+	opens := waitClusterCommands(t, replacement, "open")
 	if len(opens) != 1 || !boolValue(opens[0].Payload, "restoreArchive") || !boolValue(opens[0].Payload, "persistArchive") {
 		t.Fatal("replacement did not restore archived session")
 	}
@@ -366,7 +408,7 @@ func TestLogicalClusterRealRelayAutoscaleArchiveRecovery(t *testing.T) {
 	}
 	clusterAck(t, replacement, opens[0], map[string]any{"ok": true})
 	clusterEvent(t, replacement, id, "native_session", map[string]any{"nativeSessionId": "fresh-portable-fallback"})
-	messages := clusterCommands(t, replacement, "message")
+	messages := waitClusterCommands(t, replacement, "message")
 	if len(messages) != 1 || !strings.Contains(stringValue(messages[0].Payload, "text"), "continue the same task") || stringValue(messages[0].Payload, "text") == "continue the same task" {
 		t.Fatal("cross-Pod context handoff missing")
 	}

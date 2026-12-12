@@ -1,0 +1,194 @@
+package platform
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+type caseExecution struct {
+	CaseID     string `json:"caseId"`
+	Attempt    int64  `json:"attempt"`
+	LeaseEpoch int64  `json:"leaseEpoch"`
+	NodeID     string `json:"nodeId"`
+}
+
+var caseNodeID = regexp.MustCompile("^[a-z][a-z0-9_-]{0,47}$")
+
+func executionOf(c Command) (caseExecution, error) {
+	var x caseExecution
+	raw, ok := c.Payload["caseExecution"]
+	if !ok {
+		return x, nil
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return x, err
+	}
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&x) != nil || !safeID.MatchString(x.CaseID) || !strings.HasPrefix(x.CaseID, "case_") || !caseNodeID.MatchString(x.NodeID) || x.Attempt < 1 || x.LeaseEpoch < 1 || x.Attempt > 1<<53-1 || x.LeaseEpoch > 1<<53-1 {
+		return x, errors.New("invalid caseExecution")
+	}
+	if id, ok := c.Payload["caseId"]; ok && id != x.CaseID {
+		return x, errors.New("conflicting caseId")
+	}
+	return x, nil
+}
+
+type caseGitResult struct {
+	ConflictFiles []string      `json:"conflictFiles,omitempty"`
+	Execution     caseExecution `json:"caseExecution"`
+	WorkspaceID   string        `json:"workspaceId"`
+	Branch        string        `json:"branch"`
+	Base          string        `json:"baseCommit,omitempty"`
+	Head          string        `json:"headCommit"`
+	Before        string        `json:"beforeHead,omitempty"`
+	Child         string        `json:"childHead,omitempty"`
+	Hash          string        `json:"diffSha256,omitempty"`
+	Paths         []string      `json:"changedPaths"`
+	Clean         bool          `json:"clean"`
+}
+
+func cleanHead(ctx context.Context, dir, branch string) (string, error) {
+	name, err := runGit(ctx, dir, nil, nil, "symbolic-ref", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(name) != "refs/heads/"+branch {
+		return "", errors.New("unexpected Case branch")
+	}
+	status, err := runGit(ctx, dir, nil, nil, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
+	if err != nil {
+		return "", err
+	}
+	if status != "" {
+		return "", errors.New("Case worktree is dirty")
+	}
+	head, err := runGit(ctx, dir, nil, nil, "rev-parse", "--verify", "HEAD^{commit}")
+	return strings.TrimSpace(head), err
+}
+
+func (r *Runtime) caseGit(c Command) (caseGitResult, error) {
+	r.gitMu.Lock()
+	defer r.gitMu.Unlock()
+	var out caseGitResult
+	x, err := executionOf(c)
+	if err != nil {
+		return out, err
+	}
+	out.Execution = x
+	out.WorkspaceID = stringValue(c.Payload, "workspaceId")
+	if c.SessionID != "" || x.CaseID == "" || !safeID.MatchString(out.WorkspaceID) {
+		return out, errors.New("invalid Case machine command")
+	}
+	if err = payloadKeys(c.Payload, "caseExecution", "workspaceId", "cwd", "baseCommit", "expectedHead", "candidateCommit"); err != nil {
+		return out, err
+	}
+	dir, err := AllowedDirectory(r.cfg.Roots, stringValue(c.Payload, "cwd"))
+	if err != nil {
+		return out, err
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, time.Minute)
+	defer cancel()
+	root, err := runGit(ctx, dir, nil, nil, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return out, err
+	}
+	if filepath.Clean(strings.TrimSpace(root)) != filepath.Clean(dir) {
+		return out, errors.New("expected repository root")
+	}
+	out.Branch = "aib/case-" + x.CaseID
+	head, err := cleanHead(ctx, dir, out.Branch)
+	if err != nil {
+		return out, err
+	}
+	candidate := stringValue(c.Payload, "candidateCommit")
+	switch c.Type {
+	case "case_merge":
+		expected := stringValue(c.Payload, "expectedHead")
+		if !caseCommit(expected) || !caseCommit(candidate) || candidate == expected {
+			return out, errors.New("expected full distinct integration and child SHAs")
+		}
+		out.Before, out.Child = expected, candidate
+		if head == expected {
+			// Never merge a moving ref or a tag which merely resolves to a commit.
+			kind, err := runGit(ctx, dir, nil, nil, "cat-file", "-t", candidate)
+			if err != nil {
+				return out, err
+			}
+			if strings.TrimSpace(kind) != "commit" {
+				return out, errors.New("expected an accepted child commit")
+			}
+			if _, err = runGit(ctx, dir, nil, nil, "-c", "user.name=AI Builder", "-c", "user.email=integration@localhost", "merge", "--no-ff", "--no-edit", "--no-gpg-sign", "--no-autostash", candidate); err != nil {
+				if _, pending := runGit(ctx, dir, nil, nil, "rev-parse", "-q", "--verify", "MERGE_HEAD"); pending == nil {
+					names, listErr := runGit(ctx, dir, nil, nil, "diff", "--name-only", "--diff-filter=U", "-z", "--")
+					_, abortErr := runGit(ctx, dir, nil, nil, "merge", "--abort")
+					if abortErr != nil || listErr != nil || names == "" || !utf8.ValidString(names) {
+						return out, errors.Join(err, listErr, abortErr)
+					}
+					out.ConflictFiles = strings.Split(strings.TrimSuffix(names, "\x00"), "\x00")
+					slices.Sort(out.ConflictFiles)
+					break
+				}
+				return out, err
+			}
+		}
+		// Also reconciles a lost ACK, but only for this exact ordered pair.
+		head, err = cleanHead(ctx, dir, out.Branch)
+		if err != nil {
+			return out, err
+		}
+		parents, err := runGit(ctx, dir, nil, nil, "show", "-s", "--format=%P", head)
+		if err != nil {
+			return out, err
+		}
+		if strings.TrimSpace(parents) != expected+" "+candidate {
+			return out, errors.New("integration HEAD or accepted child changed")
+		}
+	case "git_diff":
+		out.Base = stringValue(c.Payload, "baseCommit")
+		if !caseCommit(out.Base) || candidate != "" && candidate != head {
+			return out, errors.New("case baseline or candidate mismatch")
+		}
+		if _, err = runGit(ctx, dir, nil, nil, "merge-base", "--is-ancestor", out.Base, head); err != nil {
+			return out, err
+		}
+		names, err := runGit(ctx, dir, nil, nil, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", out.Base, head, "--")
+		if err != nil {
+			return out, err
+		}
+		if !utf8.ValidString(names) {
+			return out, errors.New("invalid UTF-8 Git path")
+		}
+		out.Paths = []string{}
+		if names != "" {
+			out.Paths = strings.Split(strings.TrimSuffix(names, "\x00"), "\x00")
+			slices.Sort(out.Paths)
+		}
+		patch, err := runGit(ctx, dir, nil, nil, "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", out.Base, head, "--")
+		if err != nil {
+			return out, err
+		}
+		out.Hash = fmt.Sprintf("%x", sha256.Sum256([]byte(patch)))
+	default:
+		return out, errors.New("unknown Case Git action")
+	}
+	current, err := cleanHead(ctx, dir, out.Branch)
+	if err != nil {
+		return out, err
+	}
+	if current != head {
+		return out, errors.New("HEAD changed during observation")
+	}
+	out.Head, out.Clean = head, true
+	return out, nil
+}

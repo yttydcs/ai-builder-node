@@ -95,8 +95,9 @@ func refreshAntigravityTokenViaCLI(ctx context.Context, profile HarnessConfig) b
 	runCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, executable, "models")
+	cmd.Env = nonPlatformHostEnv()
 	if headlessAntigravityForceFileStorage() {
-		cmd.Env = append(os.Environ(), "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
+		cmd.Env = append(cmd.Env, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
 	}
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard

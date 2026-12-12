@@ -189,11 +189,23 @@ func (r *Runtime) gitDirectory(p string) (string, error) {
 	return AllowedDirectory(r.cfg.Roots, p)
 }
 
-func gitEnvironment() []string {
+func nonPlatformHostEnv() []string {
 	env := []string{}
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
-		if name := strings.ToUpper(key); !strings.HasPrefix(name, "GIT_") && !strings.HasPrefix(name, "AIB_GIT_") && name != "AIB_SESSION_TOKEN" && name != "AIB_RUNTIME_RELAY_KEY" {
+		name := strings.ToUpper(key)
+		if !strings.HasPrefix(name, "AI_BUILDER_") && !strings.HasPrefix(name, "AIB_") {
+			env = append(env, entry)
+		}
+	}
+	return env
+}
+
+func gitEnvironment() []string {
+	env := []string{}
+	for _, entry := range nonPlatformHostEnv() {
+		key, _, _ := strings.Cut(entry, "=")
+		if name := strings.ToUpper(key); !strings.HasPrefix(name, "GIT_") {
 			env = append(env, entry)
 		}
 	}
@@ -911,6 +923,18 @@ func (r *Runtime) createWorktree(c Command) (worktreeDir, worktreeBranch string,
 		return "", "", err
 	}
 	branch := "aib/" + c.SessionID
+	createFlag := "-B"
+	x, err := executionOf(c)
+	if err != nil {
+		return "", "", err
+	}
+	if x.CaseID != "" {
+		if len(repos) != 1 || repos[0] != source {
+			return "", "", errors.New("expected one Case repository")
+		}
+		branch = "aib/case-" + x.CaseID
+		createFlag = "-b"
+	}
 	created := []string{}
 	success := false
 	defer func() {
@@ -949,7 +973,39 @@ func (r *Runtime) createWorktree(c Command) (worktreeDir, worktreeBranch string,
 		} else if ref != "" && (rel == "." || len(repos) == 1) {
 			start = ref
 		}
-		if _, err := runGit(ctx, repo, nil, nil, "worktree", "add", "-B", branch, dest, start); err != nil {
+		// Preserve the preceding checkout when a new Agent takes over the Case branch.
+		previous := stringValue(c.Payload, "caseConflictHead")
+		if candidate := stringValue(c.Payload, "caseCandidate"); candidate != "" {
+			if previous != "" || x.CaseID == "" || !caseCommit(start) || !caseCommit(candidate) {
+				return "", "", errors.New("invalid Case candidate")
+			}
+			if _, err := runGit(ctx, repo, nil, nil, "merge-base", "--is-ancestor", start, candidate); err != nil {
+				return "", "", err
+			}
+			previous, start = candidate, candidate
+		} else if previous != "" && (x.Attempt < 2 || !caseCommit(previous) || !caseCommit(start)) {
+			return "", "", errors.New("invalid Case conflict retry")
+		}
+		if previous != "" {
+			old, err := runGit(ctx, repo, nil, nil, "rev-parse", "--verify", "refs/heads/"+branch)
+			if err != nil {
+				return "", "", err
+			}
+			if strings.TrimSpace(old) != previous {
+				return "", "", errors.New("conflicting Case candidate changed")
+			}
+			archive := fmt.Sprintf("%s-before-%d", branch, x.LeaseEpoch)
+			if _, err = runGit(ctx, repo, nil, nil, "branch", "-m", branch, archive); err != nil {
+				return "", "", err
+			}
+			defer func() {
+				if !success {
+					_, restoreErr := runGit(ctx, repo, nil, nil, "branch", "-m", archive, branch)
+					resultErr = errors.Join(resultErr, restoreErr)
+				}
+			}()
+		}
+		if _, err := runGit(ctx, repo, nil, nil, "worktree", "add", createFlag, branch, dest, start); err != nil {
 			return "", "", err
 		}
 		created = append(created, dest)

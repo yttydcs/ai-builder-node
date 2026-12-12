@@ -90,21 +90,43 @@ func canonicalOTASignMessage(version, platform, checksum string, size int64) []b
 	return []byte("ai-builder-node-ota-v1\n" + version + "\n" + platform + "\n" + strings.ToLower(checksum) + "\n" + strconv.FormatInt(size, 10) + "\n")
 }
 
-func verifyNodeUpdateSignature(update selfUpdatePayload) error {
-	pubHex := strings.ToLower(strings.TrimSpace(os.Getenv("AI_BUILDER_OTA_PUBLIC_KEY")))
-	if pubHex == "" {
-		pubHex = strings.ToLower(strings.TrimSpace(ReleasePublicKeyHex))
+func configuredOTAPublicKeyHex() string {
+	// Compile-time ReleasePublicKeyHex takes priority so an environment variable
+	// cannot silently replace a release key baked into an official binary.
+	if pubHex := strings.ToLower(strings.TrimSpace(ReleasePublicKeyHex)); pubHex != "" {
+		return pubHex
 	}
-	requireSigned := strings.EqualFold(strings.TrimSpace(os.Getenv("AI_BUILDER_REQUIRE_SIGNED_OTA")), "true") || pubHex != ""
-	if !requireSigned {
-		return nil
-	}
+	return strings.ToLower(strings.TrimSpace(os.Getenv("AI_BUILDER_OTA_PUBLIC_KEY")))
+}
+
+func resolveOTAPublicKey() (ed25519.PublicKey, bool, error) {
+	pubHex := configuredOTAPublicKeyHex()
 	if pubHex == "" {
-		return errors.New("OTA signature verification is required, but no Ed25519 release public key is configured")
+		return nil, false, nil
 	}
 	pubBytes, err := hex.DecodeString(pubHex)
 	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
-		return errors.New("invalid Ed25519 release public key")
+		return nil, true, errors.New("invalid Ed25519 release public key")
+	}
+	return ed25519.PublicKey(pubBytes), true, nil
+}
+
+func signedSelfUpdateEnabled() bool {
+	_, configured, err := resolveOTAPublicKey()
+	return configured && err == nil
+}
+
+func verifyNodeUpdateSignature(update selfUpdatePayload) error {
+	pubKey, configured, err := resolveOTAPublicKey()
+	if err != nil {
+		return err
+	}
+	requireSigned := strings.EqualFold(strings.TrimSpace(os.Getenv("AI_BUILDER_REQUIRE_SIGNED_OTA")), "true") || configured
+	if !requireSigned {
+		return nil
+	}
+	if !configured {
+		return errors.New("OTA signature verification is required, but no Ed25519 release public key is configured")
 	}
 	if update.signature == "" {
 		return errors.New("refusing unsigned Node OTA update: missing Ed25519 signature")
@@ -114,7 +136,7 @@ func verifyNodeUpdateSignature(update selfUpdatePayload) error {
 		return errors.New("invalid Node OTA Ed25519 signature")
 	}
 	msg := canonicalOTASignMessage(update.version, update.platform, update.checksum, update.size)
-	if !ed25519.Verify(ed25519.PublicKey(pubBytes), msg, sigBytes) {
+	if !ed25519.Verify(pubKey, msg, sigBytes) {
 		return errors.New("Node OTA Ed25519 signature verification failed")
 	}
 	return nil
@@ -273,10 +295,26 @@ func (r *Runtime) installNodeUpdate(ctx context.Context, exe string, update self
 	return nil
 }
 
+func nodeSelfTestEnv() []string {
+	env := []string{}
+	for _, entry := range os.Environ() {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToUpper(key) {
+		case "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "AIB_TEST_FAIL_VERSION":
+			env = append(env, entry)
+		}
+	}
+	return env
+}
+
 func checkNodeUpdateVersion(ctx context.Context, binary, version string) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "--version")
+	cmd.Env = nodeSelfTestEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("Node update --version self-test failed: %w", err)

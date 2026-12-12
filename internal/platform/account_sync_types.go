@@ -79,13 +79,14 @@ type AccountSyncResult struct {
 }
 
 type accountSyncRequest struct {
-	OperationID       string   `json:"operationId"`
-	Action            string   `json:"action"`
-	HarnessID         string   `json:"harnessId"`
-	AccountID         string   `json:"accountId,omitempty"`
-	AccountVersion    int      `json:"accountVersion,omitempty"`
-	SelectedProviders []string `json:"selectedProviders,omitempty"`
-	BackupID          string   `json:"backupId,omitempty"`
+	CaseExecution     *caseExecution `json:"caseExecution,omitempty"`
+	OperationID       string         `json:"operationId"`
+	Action            string         `json:"action"`
+	HarnessID         string         `json:"harnessId"`
+	AccountID         string         `json:"accountId,omitempty"`
+	AccountVersion    int            `json:"accountVersion,omitempty"`
+	SelectedProviders []string       `json:"selectedProviders,omitempty"`
+	BackupID          string         `json:"backupId,omitempty"`
 }
 
 func accountJSONObject(raw []byte) (map[string]json.RawMessage, error) {

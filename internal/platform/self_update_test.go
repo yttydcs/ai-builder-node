@@ -22,15 +22,34 @@ import (
 )
 
 func TestNodeBuildReport(t *testing.T) {
-	version, channel, commit, built := BuildVersion, BuildChannel, BuildCommit, BuildTime
-	t.Cleanup(func() { BuildVersion, BuildChannel, BuildCommit, BuildTime = version, channel, commit, built })
-	BuildVersion, BuildChannel, BuildCommit, BuildTime = "dev-21-2b4851b", "dev", "2b4851b", "2026-12-08T14:00:00Z"
+	version, channel, commit, built, pubKey := BuildVersion, BuildChannel, BuildCommit, BuildTime, ReleasePublicKeyHex
+	t.Cleanup(func() {
+		BuildVersion, BuildChannel, BuildCommit, BuildTime, ReleasePublicKeyHex = version, channel, commit, built, pubKey
+	})
+	BuildVersion, BuildChannel, BuildCommit, BuildTime, ReleasePublicKeyHex = "dev-21-2b4851b", "dev", "2b4851b", "2026-12-08T14:00:00Z", ""
+	t.Setenv("AI_BUILDER_OTA_PUBLIC_KEY", "")
+	t.Setenv("AI_BUILDER_REQUIRE_SIGNED_OTA", "")
 	r := &Runtime{store: &Store{}, cfg: Config{Name: "node", Capacity: 1}, updateMode: "binary"}
 	for _, payload := range []map[string]any{r.machinePayload(), r.heartbeatPayload()} {
 		if payload["version"] != BuildVersion || payload["nodeChannel"] != BuildChannel || payload["nodeCommit"] != BuildCommit ||
-			payload["buildTime"] != BuildTime || payload["selfUpdateMode"] != "binary" || payload["selfUpdate"] != true {
+			payload["buildTime"] != BuildTime || payload["selfUpdateMode"] != "binary" || payload["selfUpdate"] != true ||
+			payload["signedSelfUpdate"] != false {
 			t.Fatal(payload)
 		}
+	}
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AI_BUILDER_OTA_PUBLIC_KEY", hex.EncodeToString(pub))
+	for _, payload := range []map[string]any{r.machinePayload(), r.heartbeatPayload()} {
+		if payload["signedSelfUpdate"] != true {
+			t.Fatalf("expected signedSelfUpdate=true when valid OTA public key is configured: %+v", payload)
+		}
+	}
+	t.Setenv("AI_BUILDER_OTA_PUBLIC_KEY", "not-a-valid-key")
+	if r.heartbeatPayload()["signedSelfUpdate"] != false {
+		t.Fatal("expected signedSelfUpdate=false when configured OTA public key is invalid")
 	}
 	for _, tc := range []struct {
 		override  string
@@ -314,5 +333,156 @@ func TestNodeUpdateEd25519SignatureVerification(t *testing.T) {
 	}
 	if hit {
 		t.Fatal("downloadNodeUpdate must reject invalid signature before making any HTTP download request")
+	}
+}
+
+func TestNodeUpdatePublicKeyPriorityAndFailClosed(t *testing.T) {
+	origKey := ReleasePublicKeyHex
+	t.Cleanup(func() { ReleasePublicKeyHex = origKey })
+
+	buildPub, buildPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envPub, envPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checksum := fmt.Sprintf("%x", sha256.Sum256([]byte("priority-binary")))
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+	size := int64(15)
+	msg := canonicalOTASignMessage("v3.0.0", platform, checksum, size)
+	buildSig := hex.EncodeToString(ed25519.Sign(buildPriv, msg))
+	envSig := hex.EncodeToString(ed25519.Sign(envPriv, msg))
+
+	// Build-time ReleasePublicKeyHex MUST take precedence over AI_BUILDER_OTA_PUBLIC_KEY.
+	ReleasePublicKeyHex = hex.EncodeToString(buildPub)
+	t.Setenv("AI_BUILDER_OTA_PUBLIC_KEY", hex.EncodeToString(envPub))
+	t.Setenv("AI_BUILDER_REQUIRE_SIGNED_OTA", "")
+	if !signedSelfUpdateEnabled() {
+		t.Fatal("expected signedSelfUpdateEnabled=true when ReleasePublicKeyHex is valid")
+	}
+	if err := verifyNodeUpdateSignature(selfUpdatePayload{
+		version: "v3.0.0", platform: platform, checksum: checksum, size: size, signature: envSig,
+	}); err == nil {
+		t.Fatal("environment variable AI_BUILDER_OTA_PUBLIC_KEY must not override compile-time ReleasePublicKeyHex")
+	}
+	if err := verifyNodeUpdateSignature(selfUpdatePayload{
+		version: "v3.0.0", platform: platform, checksum: checksum, size: size, signature: buildSig,
+	}); err != nil {
+		t.Fatalf("expected signature from compile-time ReleasePublicKeyHex to pass: %v", err)
+	}
+
+	// Requiring signed OTA without any configured key must report signedSelfUpdate=false and fail closed.
+	ReleasePublicKeyHex = ""
+	t.Setenv("AI_BUILDER_OTA_PUBLIC_KEY", "")
+	t.Setenv("AI_BUILDER_REQUIRE_SIGNED_OTA", "true")
+	if signedSelfUpdateEnabled() {
+		t.Fatal("expected signedSelfUpdateEnabled=false without a configured key")
+	}
+	if err := verifyNodeUpdateSignature(selfUpdatePayload{
+		version: "v3.0.0", platform: platform, checksum: checksum, size: size,
+	}); err == nil {
+		t.Fatal("expected AI_BUILDER_REQUIRE_SIGNED_OTA=true without a key to fail closed")
+	}
+
+	// Without key or REQUIRE_SIGNED_OTA, unsigned self-hosted upgrades remain allowed and signedSelfUpdate is false.
+	t.Setenv("AI_BUILDER_REQUIRE_SIGNED_OTA", "")
+	if signedSelfUpdateEnabled() {
+		t.Fatal("expected signedSelfUpdateEnabled=false when unconfigured")
+	}
+	if err := verifyNodeUpdateSignature(selfUpdatePayload{
+		version: "v3.0.0", platform: platform, checksum: checksum, size: size,
+	}); err != nil {
+		t.Fatalf("expected unsigned self-hosted update to remain compatible when unconfigured: %v", err)
+	}
+}
+
+func TestSubprocessEnvIsolationAndStatePermissions(t *testing.T) {
+	t.Setenv("AI_BUILDER_ENROLLMENT_TOKEN", "enroll-secret-value")
+	t.Setenv("AI_BUILDER_NODE_STATE", "/tmp/private-state.json")
+	t.Setenv("AIB_SESSION_TOKEN", "asess_inherited_secret")
+	t.Setenv("AIB_RUNTIME_RELAY_KEY", "relay_inherited_secret")
+	t.Setenv("GIT_SSH_COMMAND", "evil-ssh")
+	t.Setenv("UNRELATED_HOST_SECRET", "host-secret-should-not-enter-scripts")
+
+	hasKey := func(env []string, target string) bool {
+		for _, entry := range env {
+			k, _, _ := strings.Cut(entry, "=")
+			if strings.EqualFold(k, target) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. nonPlatformHostEnv strips AI_BUILDER_* and AIB_*.
+	hostEnv := nonPlatformHostEnv()
+	for _, forbidden := range []string{"AI_BUILDER_ENROLLMENT_TOKEN", "AI_BUILDER_NODE_STATE", "AIB_SESSION_TOKEN", "AIB_RUNTIME_RELAY_KEY"} {
+		if hasKey(hostEnv, forbidden) {
+			t.Fatalf("nonPlatformHostEnv leaked %s", forbidden)
+		}
+	}
+
+	// 2. gitEnvironment strips GIT_*, AI_BUILDER_*, and AIB_*.
+	gitEnv := gitEnvironment()
+	for _, forbidden := range []string{"AI_BUILDER_ENROLLMENT_TOKEN", "AI_BUILDER_NODE_STATE", "AIB_SESSION_TOKEN", "AIB_RUNTIME_RELAY_KEY", "GIT_SSH_COMMAND"} {
+		if hasKey(gitEnv, forbidden) {
+			t.Fatalf("gitEnvironment leaked %s", forbidden)
+		}
+	}
+
+	// 3. nodeSelfTestEnv uses a minimal allowlist without platform or host secrets.
+	selfTestEnv := nodeSelfTestEnv()
+	for _, forbidden := range []string{"AI_BUILDER_ENROLLMENT_TOKEN", "AI_BUILDER_NODE_STATE", "AIB_SESSION_TOKEN", "UNRELATED_HOST_SECRET"} {
+		if hasKey(selfTestEnv, forbidden) {
+			t.Fatalf("nodeSelfTestEnv leaked %s", forbidden)
+		}
+	}
+
+	// 4. scriptProcessEnv keeps only allowlisted OS vars + scoped run AIB_SESSION_TOKEN, never host secrets or nodeToken.
+	r := &Runtime{aibPath: filepath.Join(t.TempDir(), "aib")}
+	scriptEnv := r.scriptProcessEnv(scriptLaunch{
+		RunID:           "srun_123",
+		ProjectID:       "proj_1",
+		SessionToken:    "asrun_srun_123.scoped",
+		RuntimeEndpoint: "http://127.0.0.1:24000",
+		Env: map[string]string{
+			"AI_BUILDER_OVERRIDE": "blocked",
+			"AIB_FAKE":            "blocked",
+			"USER_PARAM":          "ok",
+		},
+	}, "")
+	for _, forbidden := range []string{"AI_BUILDER_ENROLLMENT_TOKEN", "AI_BUILDER_NODE_STATE", "AI_BUILDER_OVERRIDE", "AIB_FAKE", "AIB_RUNTIME_RELAY_KEY", "UNRELATED_HOST_SECRET"} {
+		if hasKey(scriptEnv, forbidden) {
+			t.Fatalf("scriptProcessEnv leaked %s", forbidden)
+		}
+	}
+	if !hasKey(scriptEnv, "AIB_SESSION_TOKEN") || !hasKey(scriptEnv, "USER_PARAM") {
+		t.Fatalf("scriptProcessEnv missing expected scoped env vars: %v", scriptEnv)
+	}
+
+	// 5. state.json is persisted with owner-only private file permissions.
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	store, err := OpenStore(statePath, "https://controller.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Enroll("machine_perm_1", "node-secret-token-123456"); err != nil {
+		store.Close()
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPrivateFile(statePath, info); err != nil {
+		t.Fatalf("state.json does not satisfy private file check: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Fatalf("state.json mode = %o, want 0600", info.Mode().Perm())
 	}
 }

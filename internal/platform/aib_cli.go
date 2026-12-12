@@ -41,8 +41,14 @@ Usage:
   aib session cancel ID
   aib case list [--project ID | --personal] [--status STATUS] [--format compact|json]
   aib case show CASE_ID [--format compact|json]
-  aib case report [--case CASE_ID] --outcome OUTCOME --summary TEXT [--branch BRANCH] [--commit SHA] [--modified-file PATH]... [--evidence-file PATH] [--findings-file PATH] [--format compact|json]
-  aib case handoff --title TEXT [--objective TEXT] [--protocol software-change/v1|incident-recovery/v1] [--gate-command CMD] [--format compact|json]
+  aib case events CASE --after-seq N
+  aib case child PARENT --file JSON
+  aib case delegate --project ID --file JSON
+  aib case report [--case CASE_ID] --summary TEXT [--commit SHA] [--findings-file JSON]
+  aib case handoff --title TEXT --objective TEXT --protocol ID [--workspace ID]
+  aib automation discover [--project ID | --personal | --system] [--kind KIND] [--cursor CURSOR] [--limit N]
+  aib automation validate|dry-run|apply --file JSON_OR_STDIN
+  aib automation rollback --target-version N --expected-version M [--project ID | --personal | --system]
   aib skill list
   aib skill pull SLUG_OR_ID [--dest DIR]
   aib file list [--project ID | --personal]
@@ -299,7 +305,7 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 		return runAIBGitCredential(ctx, args, in, out)
 	}
 	action := ""
-	if domain == "memory" || domain == "session" || domain == "auth" || domain == "skill" || domain == "device" || domain == "file" || domain == "table" || domain == "script" || domain == "event" || domain == "message" || domain == "case" {
+	if domain == "memory" || domain == "session" || domain == "auth" || domain == "skill" || domain == "device" || domain == "file" || domain == "table" || domain == "script" || domain == "event" || domain == "message" || domain == "automation" || domain == "case" {
 		if len(args) == 0 {
 			return errors.New("missing subcommand; run aib --help")
 		}
@@ -312,6 +318,9 @@ func RunAIB(ctx context.Context, args []string, in io.Reader, out io.Writer) err
 	}
 	if domain == "event" || domain == "message" {
 		return runAIBEvent(ctx, domain, action, args, in, out)
+	}
+	if domain == "automation" {
+		return runAIBAutomation(ctx, action, args, in, out)
 	}
 	if domain == "case" {
 		return runAIBCase(ctx, action, args, in, out)

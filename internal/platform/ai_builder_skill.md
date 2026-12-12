@@ -70,4 +70,4 @@ Honor live project roles, directory boundaries and device confirmation requireme
 
 ## 后台事项
 
-用 `aib case list` 和 `aib case show CASE_ID` 查阅事项。用 `aib case handoff --title TEXT --objective TEXT` 将当前会话的任务交给后台。调查、实现或审查结束后，在当前回合调用 `aib case report --outcome OUTCOME --summary TEXT` 交卷。证据可通过 `--evidence-file` 和 `--findings-file` 提交，阻断项须附具体现象与复现。
+用 `aib case list`、`aib case show CASE_ID`、`aib case events CASE_ID --after-seq N` 查看事项。用 `aib case handoff --protocol ID --title TEXT --objective TEXT` 交接任务。执行会话用 `aib case report --summary TEXT [--commit SHA] [--findings-file JSON]` 提交声明。平台独立验证证据。授权后可用 `aib case child PARENT --file JSON` 或 `aib case delegate --project ID --file JSON`。配置会话可用 `aib automation discover` 及 `validate`、`dry-run`、`apply`，后三项用 `--file JSON` 提供完整请求。

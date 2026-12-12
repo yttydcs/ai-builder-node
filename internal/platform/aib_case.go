@@ -16,32 +16,37 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 	f := flag.NewFlagSet("aib case "+action, flag.ContinueOnError)
 	f.SetOutput(out)
 	format := f.String("format", "compact", "compact or json output")
-	var id, project, status, outcome, summary, branch, commit, evidence, findings, title, objective, protocol, gate string
+	var id, project, status, summary, commit, findings, title, objective, protocol, workspace, file string
 	var personal bool
-	var modified aibStringList
+	var after int64
 	switch action {
 	case "list":
 		f.StringVar(&project, "project", "", "project ID")
-		f.BoolVar(&personal, "personal", false, "use personal scope")
-		f.StringVar(&status, "status", "", "case status")
-	case "show":
+		f.BoolVar(&personal, "personal", false, "personal scope")
+		f.StringVar(&status, "status", "", "status")
+	case "show", "events", "child":
 		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 			id, args = args[0], args[1:]
 		}
+		if action == "events" {
+			f.Int64Var(&after, "after-seq", 0, "exclusive event cursor")
+		}
+		if action == "child" {
+			f.StringVar(&file, "file", "", "request JSON or -")
+		}
+	case "delegate":
+		f.StringVar(&project, "project", "", "project ID")
+		f.StringVar(&file, "file", "", "request JSON or -")
 	case "report":
-		f.StringVar(&id, "case", os.Getenv("AIB_CASE_ID"), "case ID (defaults to the current case)")
-		f.StringVar(&outcome, "outcome", "", "structured outcome")
-		f.StringVar(&summary, "summary", "", "result summary")
-		f.StringVar(&branch, "branch", "", "candidate branch")
+		f.StringVar(&id, "case", os.Getenv("AIB_CASE_ID"), "case ID")
+		f.StringVar(&summary, "summary", "", "claim summary")
 		f.StringVar(&commit, "commit", "", "candidate commit")
-		f.Var(&modified, "modified-file", "changed path relative to the repository (repeatable)")
-		f.StringVar(&evidence, "evidence-file", "", "JSON evidence object")
 		f.StringVar(&findings, "findings-file", "", "JSON findings array")
 	case "handoff":
 		f.StringVar(&title, "title", "", "case title")
 		f.StringVar(&objective, "objective", "", "acceptance objective")
-		f.StringVar(&protocol, "protocol", "software-change/v1", "software-change/v1 or incident-recovery/v1")
-		f.StringVar(&gate, "gate-command", "", "verification command")
+		f.StringVar(&protocol, "protocol", "", "published protocol ID")
+		f.StringVar(&workspace, "workspace", "", "workspace ID")
 	default:
 		return errors.New("unknown case subcommand; run aib --help")
 	}
@@ -66,7 +71,7 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 			q.Set("scope", "personal")
 		} else if project != "" {
 			q.Set("scope", "project")
-			q.Set("projectId", project)
+			q.Set("scopeId", project)
 		}
 		if status != "" {
 			q.Set("status", status)
@@ -74,48 +79,78 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 		if len(q) != 0 {
 			path += "?" + q.Encode()
 		}
-	case "show", "report":
+	case "show", "report", "events", "child":
 		if action == "report" && id == "" {
 			id = "current"
 		}
 		if !safeID.MatchString(id) || !strings.HasPrefix(id, "case_") && !(action == "report" && id == "current") {
 			return errors.New("a case ID is required")
 		}
-		path += "/" + id
-		if action == "report" {
-			if strings.TrimSpace(outcome) == "" || strings.TrimSpace(summary) == "" {
-				return errors.New("--outcome and --summary are required")
+		path = "/" + id
+		switch action {
+		case "events":
+			if after < 0 || after > 1<<53-1 {
+				return errors.New("invalid --after-seq")
 			}
-			method, path = "POST", path+"/report"
-			body = map[string]any{"outcome": outcome, "summary": summary, "candidateBranch": branch, "candidateCommit": commit}
-			if len(modified) != 0 {
-				body["modifiedFiles"] = modified
+			path += fmt.Sprintf("/events?afterSeq=%d", after)
+		case "child":
+			data, err := requestObject(file, in)
+			if err != nil {
+				return err
 			}
-			for _, file := range []struct {
-				path, field string
-				shape       byte
-			}{{evidence, "evidence", '{'}, {findings, "findings", '['}} {
-				if file.path == "" {
-					continue
-				}
-				data, err := aibScriptFile(file.path, in)
+			method, path, body = "POST", path+"/children", data
+		case "report":
+			if strings.TrimSpace(summary) == "" || commit != "" && !caseCommit(commit) {
+				return errors.New("provide --summary and optionally a full --commit SHA")
+			}
+			method, path, body = "POST", path+"/report", map[string]any{"summary": summary}
+			if commit != "" {
+				body["candidateCommit"] = commit
+			}
+			if findings != "" {
+				data, err := aibScriptFile(findings, in)
 				if err != nil {
 					return err
 				}
-				trimmed := strings.TrimSpace(string(data))
-				if !json.Valid(data) || trimmed[0] != file.shape {
-					return fmt.Errorf("invalid JSON %s file", file.field)
+				var items []struct {
+					Path    string
+					Line    *int
+					Message string
 				}
-				body[file.field] = json.RawMessage(data)
+				dec := json.NewDecoder(strings.NewReader(string(data)))
+				dec.DisallowUnknownFields()
+				if !json.Valid(data) || dec.Decode(&items) != nil || items == nil {
+					return errors.New("invalid findings array")
+				}
+				for _, v := range items {
+					if v.Path == "" || v.Message == "" || v.Line != nil && *v.Line < 1 {
+						return errors.New("invalid finding")
+					}
+				}
+				body["findings"] = json.RawMessage(data)
 			}
 		}
-	case "handoff":
-		if strings.TrimSpace(title) == "" || protocol != "software-change/v1" && protocol != "incident-recovery/v1" {
-			return errors.New("--title and a supported --protocol are required")
+	case "delegate":
+		if !safeID.MatchString(project) {
+			return errors.New("--project is required")
 		}
-		method, path = "POST", path+"/handoff"
-		body = map[string]any{"sessionId": os.Getenv("AIB_SESSION_ID"), "title": title, "objective": objective,
-			"protocol": protocol, "gateCommand": gate}
+		data, err := requestObject(file, in)
+		if err != nil {
+			return err
+		}
+		if p, ok := data["projectId"]; ok && p != project {
+			return errors.New("conflicting projectId")
+		}
+		method, body = "POST", data
+		body["projectId"] = project
+	case "handoff":
+		if strings.TrimSpace(title) == "" || strings.TrimSpace(objective) == "" || strings.TrimSpace(protocol) == "" || workspace != "" && !safeID.MatchString(workspace) {
+			return errors.New("provide --title, --objective, --protocol and optionally --workspace ID")
+		}
+		method, path, body = "POST", "/handoff", map[string]any{"title": title, "objective": objective, "protocolId": protocol}
+		if workspace != "" {
+			body["workspaceId"] = workspace
+		}
 	}
 	credentials, err := loadAIBCredentials()
 	if err != nil {
@@ -126,9 +161,19 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 		return err
 	}
 	base := "/cases"
-	if strings.HasPrefix(credentials.Token, "asess_") || action == "report" {
-		base = "/runtime/cases"
+	if action == "delegate" {
+		base = "/my/case-delegations"
 	}
+	if strings.HasPrefix(credentials.Token, "asess_") {
+		base = "/runtime" + base
+	} else if action == "report" {
+		return errors.New("report requires a session token")
+	} else if action == "handoff" {
+		if id := os.Getenv("AIB_SESSION_ID"); id != "" {
+			body["sessionId"] = id
+		}
+	}
+
 	limit := aibResponseLimit
 	if action == "show" {
 		limit = 8 << 20

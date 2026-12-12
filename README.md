@@ -12,7 +12,7 @@
 
 </div>
 
-**The machine-side half of AI Builder.** One Go binary per Windows/Linux machine (or Kubernetes worker) that discovers your installed coding agents and drives them over their **documented stdio protocols** (ACP v1, Codex App Server, Pi RPC). It never scrapes TUIs, injects into desktop apps, or reads private databases. Provider sign-in and workspaces stay with the execution environment.
+**The machine-side half of AI Builder.** One Go binary per Windows/Linux machine (or Kubernetes worker) that discovers your installed coding agents and drives them over their **documented stdio protocols** (ACP v1, Codex App Server, Pi RPC). It never scrapes TUIs, injects into desktop apps, or reads private databases. Workspaces and local provider sign-ins stay with the execution environment; when multi-machine Account Pool sync is enabled, the Controller delivers envelope-encrypted credentials only to authorized trusted Nodes.
 
 **中文简介** · Windows／Linux 原生编程 Agent 执行端，支持 Kubernetes Worker 与 `aib` CLI。通过公开协议启动和管理会话，具备持久化 Outbox 与进程树生命周期管理，网络恢复后继续投递结果。
 
@@ -173,6 +173,8 @@ Configure additional ACP profiles with the local `harnesses` array. Discovery ch
 | Enrollment and transport | Use a one-time enrollment token and keep the resulting machine identity and state private. The Node connects outbound to a Controller origin without `/api/v1`. HTTPS is the default requirement outside loopback. |
 | Native history and permissions | Public APIs and recorded profile, directory, and project bindings guard resume. Features such as ACP list/load, Pi enumeration, and permission prompts follow the negotiated adapter support. |
 | Delivery and recovery | A transient failure retries with the same IDs. A crash mid-command leaves the outcome explicitly unknown. A process restart creates a new Node instance and interrupts old active platform sessions. Permanent Controller rejections stop the Node and retain queued outbox data. |
+| OTA self-update | Binary updates enforce size limits, SHA-256 verification, and a 5-second `--version` self-test in a minimal isolated environment before atomic replacement. Optional offline Ed25519 signature verification runs before download: compile-time `ReleasePublicKeyHex` takes priority over `AI_BUILDER_OTA_PUBLIC_KEY`; `AI_BUILDER_REQUIRE_SIGNED_OTA=true` fails closed if no valid key is configured; heartbeats report `signedSelfUpdate: true` only when a valid verification key is actually active. |
+| Subprocess credentials | `state.json` (including `nodeToken`) is restricted to owner-only permissions (`0600` on Unix, owner-only protected DACL on Windows). `nodeToken` and `AI_BUILDER_*` platform variables are never injected into Harness, hosted script, Git, or self-test subprocesses; only scoped `AIB_SESSION_TOKEN` (`asess_*`/`asrun_*`) is injected where required for the `aib` CLI, and secrets are redacted from logs and stderr. |
 
 <details>
 <summary>Native catalogs, resource sync, and runtime maintenance</summary>
