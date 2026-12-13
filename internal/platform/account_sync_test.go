@@ -864,8 +864,13 @@ func TestAccountSyncRuntimePayloadHTTPAndSecretFreeACKs(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "RESOURCE_CHANGED", "message": "upstream accidentally echoed " + secret}})
 		case strings.HasPrefix(request.URL.Path, "/api/v1/machines/fixture-machine/commands/") && strings.HasSuffix(request.URL.Path, "/result"):
 			body, _ := io.ReadAll(request.Body)
-			if bytes.Contains(body, []byte(secret)) || !bytes.Contains(body, []byte("accountSyncResult")) {
-				t.Error("command ACK exposed secret material or omitted account metadata")
+			var ack map[string]any
+			if err := json.Unmarshal(body, &ack); err != nil {
+				t.Error(err)
+			}
+			_, hasResult := ack["accountSyncResult"]
+			if bytes.Contains(body, []byte(secret)) || hasResult != boolValue(ack, "ok") {
+				t.Error("command ACK exposed secret material or had unexpected account metadata")
 			}
 			mu.Lock()
 			acks++
@@ -925,7 +930,7 @@ func TestAccountSyncRuntimePayloadHTTPAndSecretFreeACKs(t *testing.T) {
 		t.Fatal("clear command failed")
 	}
 	_, ack, _ = runAccountSyncCommand(t, r, "failed", "push", nil)
-	if boolValue(ack, "ok") || strings.Contains(stringValue(ack, "error"), secret) {
+	if len(ack) != 2 || ack["ok"] != false || stringValue(ack, "error") == "" || strings.Contains(stringValue(ack, "error"), secret) {
 		t.Fatal("credential endpoint failure was not safely ACKed")
 	}
 	_, ack, _ = runAccountSyncCommand(t, r, "inline-secret", "push", map[string]any{"payload": map[string]string{"token": secret}})

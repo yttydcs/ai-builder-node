@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -254,6 +255,12 @@ func (r *Runtime) Run(ctx context.Context) error {
 			return err
 		default:
 		}
+		if r.store.outboxFull() {
+			if !wait(ctx, delay) {
+				return nil
+			}
+			continue
+		}
 		commands, err := r.client.Commands(ctx)
 		if err != nil {
 			if permanentControllerError(err) {
@@ -392,7 +399,7 @@ func wait(ctx context.Context, d time.Duration) bool {
 func (r *Runtime) dispatch(c Command) error {
 	id, _ := r.store.Credentials()
 	validSession := safeID.MatchString(c.SessionID)
-	if c.Type == "self_update" || c.Type == "script_start" || c.Type == "script_cancel" || c.Type == "repo_sync" || c.Type == "git_diff" || c.Type == "case_merge" || c.Type == "workspace_probe" || c.Type == "workspace_files" || c.Type == "inspect" || c.Type == "inspect_cancel" || c.Type == "harness_sync" || c.Type == "machine_settings" || c.Type == "account_sync" || workspaceCommand(c.Type) {
+	if c.Type == "worktree_cleanup" || c.Type == "self_update" || c.Type == "script_start" || c.Type == "script_cancel" || c.Type == "repo_sync" || c.Type == "git_diff" || c.Type == "case_merge" || c.Type == "workspace_probe" || c.Type == "workspace_files" || c.Type == "inspect" || c.Type == "inspect_cancel" || c.Type == "harness_sync" || c.Type == "machine_settings" || c.Type == "account_sync" || workspaceCommand(c.Type) {
 		validSession = c.SessionID == ""
 	}
 	if c.MachineID != id || !safeID.MatchString(c.ID) || !validSession {
@@ -416,7 +423,7 @@ func (r *Runtime) dispatch(c Command) error {
 		queueKey = "#workspaces"
 	} else if c.Type == "repo_sync" {
 		queueKey = "#repo-sync"
-	} else if c.Type == "git_diff" || c.Type == "case_merge" {
+	} else if c.Type == "worktree_cleanup" || c.Type == "git_diff" || c.Type == "case_merge" {
 		queueKey = "#git-diff"
 	} else if c.Type == "workspace_probe" || c.Type == "workspace_files" {
 		queueKey = "#workspace-probe"
@@ -515,9 +522,11 @@ func (r *Runtime) sessionWorker(queue <-chan Command) {
 			}
 			if c.Type == "account_sync" {
 				data, err := r.accountSync(c)
-				result := map[string]any{"ok": err == nil, "accountSyncResult": data}
+				result := map[string]any{"ok": err == nil}
 				if err != nil {
 					result["error"] = shortText(err.Error(), 2048)
+				} else {
+					result["accountSyncResult"] = data
 				}
 				if completeErr := r.store.Complete(c, result); completeErr != nil {
 					r.fail(completeErr)
@@ -1461,6 +1470,7 @@ func (r *Runtime) emit(sessionID, kind, text string, data map[string]any) error 
 		r.mu.Unlock()
 	}
 	id, _ := r.store.Credentials()
+	text = strings.ReplaceAll(strings.ToValidUTF8(text, "\uFFFD"), "\x00", "")
 	if utf8.RuneCountInString(text) > 100000 {
 		runes := []rune(text)
 		for len(runes) > 100000 {
@@ -1470,6 +1480,21 @@ func (r *Runtime) emit(sessionID, kind, text string, data map[string]any) error 
 			runes = runes[100000:]
 		}
 		text = string(runes)
+	}
+	if kind == "permission_request" {
+		data = maps.Clone(data)
+		for _, key := range []string{"details", "toolCall", "params"} {
+			if value, ok := data[key]; ok {
+				raw, err := json.Marshal(value)
+				if err != nil {
+					return err
+				}
+				if len(raw) > 60000 {
+					data[key] = truncatedDetails(raw)
+					data["truncated"] = true
+				}
+			}
+		}
 	}
 	if kind == "tool_call" || kind == "tool_result" || kind == "notice" {
 		if raw, err := json.Marshal(data); err != nil {
@@ -1486,7 +1511,7 @@ func (r *Runtime) emit(sessionID, kind, text string, data map[string]any) error 
 	return err
 }
 
-func truncateEventData(data map[string]any, raw []byte) map[string]any {
+func truncatedDetails(raw []byte) string {
 	details := strings.ToValidUTF8(string(raw[:min(len(raw), 60000)]), "")
 	// Account for escaping the JSON prefix again inside the details string.
 	for len(details) > 0 {
@@ -1499,7 +1524,11 @@ func truncateEventData(data map[string]any, raw []byte) map[string]any {
 		cut := max(len(details)-excess, len(details)/2)
 		details = strings.ToValidUTF8(details[:cut], "")
 	}
-	truncated := map[string]any{"truncated": true, "details": details}
+	return details
+}
+
+func truncateEventData(data map[string]any, raw []byte) map[string]any {
+	truncated := map[string]any{"truncated": true, "details": truncatedDetails(raw)}
 	for _, key := range []string{
 		"toolCallId", "id", "parentToolCallId", "turnId", "turn_id", "type",
 		"toolName", "name", "tool", "title", "status", "sessionUpdate",

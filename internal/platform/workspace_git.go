@@ -1029,11 +1029,15 @@ func (r *Runtime) cleanupGitWorktree(c Command) error {
 	defer r.lifecycleMu.Unlock()
 	r.gitMu.Lock()
 	defer r.gitMu.Unlock()
-	if err := payloadKeys(c.Payload, "cwd", "branch", "force", "keepBranch"); err != nil {
+	if err := payloadKeys(c.Payload, "cwd", "branch", "force", "keepBranch", "targetSessionId"); err != nil {
 		return err
 	}
 	branch := stringValue(c.Payload, "branch")
-	if branch != "aib/"+c.SessionID || !safeID.MatchString(c.SessionID) {
+	targetID := stringValue(c.Payload, "targetSessionId")
+	if targetID == "" {
+		targetID = c.SessionID
+	}
+	if branch != "aib/"+targetID || !safeID.MatchString(targetID) {
 		return errors.New("cleanup requires this session's temporary aib branch")
 	}
 	cwd, err := AllowedDirectory(r.cfg.Roots, stringValue(c.Payload, "cwd"))
@@ -1041,7 +1045,7 @@ func (r *Runtime) cleanupGitWorktree(c Command) error {
 		return err
 	}
 	container, name := filepath.Base(filepath.Dir(cwd)), filepath.Base(cwd)
-	if container != "worktrees" && container != ".aib-worktrees" || name != c.SessionID && !strings.HasSuffix(name, "-"+c.SessionID) {
+	if container != "worktrees" && container != ".aib-worktrees" || name != targetID && !strings.HasSuffix(name, "-"+targetID) {
 		return errors.New("cleanup requires a generated session worktree directory")
 	}
 	r.mu.Lock()

@@ -156,7 +156,7 @@ func OpenStore(path, controller string) (*Store, error) {
 		if loaded.MachineID == "" && (len(loaded.Commands) > 0 || len(loaded.Outbox) > 0 || len(loaded.ActiveSessions) > 0) {
 			return nil, errors.New("unenrolled node state contains owned commands or events")
 		}
-		if len(loaded.Outbox) > 10000 {
+		if len(loaded.Outbox) > recoveryOutboxLimit {
 			return nil, errors.New("node state outbox exceeds supported capacity")
 		}
 		for id, record := range loaded.Commands {
@@ -204,7 +204,7 @@ func OpenStore(path, controller string) (*Store, error) {
 			record.Complete = true
 			record.Result = map[string]any{"ok": false, "error": "Node restarted during command; outcome is unknown. Native history may be resumed in a new session when supported."}
 			s.data.Commands[id] = record
-			if err := s.appendLocked("/machines/"+s.data.MachineID+"/commands/"+id+"/result", record.Result); err != nil {
+			if err := s.appendWithLimitLocked(recoveryOutboxLimit, "/machines/"+s.data.MachineID+"/commands/"+id+"/result", record.Result); err != nil {
 				return nil, err
 			}
 		}
@@ -214,7 +214,7 @@ func OpenStore(path, controller string) (*Store, error) {
 			return nil, errors.New("node state has an invalid owned session identity")
 		}
 		event := Event{EventID: randomID(), Type: "status", Data: map[string]any{"status": "interrupted"}}
-		if err := s.appendLocked("/machines/"+s.data.MachineID+"/sessions/"+id+"/events", map[string]any{"events": []Event{event}}); err != nil {
+		if err := s.appendWithLimitLocked(recoveryOutboxLimit, "/machines/"+s.data.MachineID+"/sessions/"+id+"/events", map[string]any{"events": []Event{event}}); err != nil {
 			return nil, err
 		}
 	}
@@ -379,8 +379,25 @@ func (s *Store) Enroll(id, token string) error {
 	s.data.NodeToken = token
 	return s.saveLocked()
 }
+
+const (
+	outboxLimit = 10000
+	// Startup may also settle pending commands and interrupted sessions.
+	recoveryOutboxLimit = 2 * outboxLimit
+)
+
+func (s *Store) outboxFull() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.data.Outbox) >= outboxLimit
+}
+
 func (s *Store) appendLocked(path string, body any) error {
-	if len(s.data.Outbox) >= 10000 {
+	return s.appendWithLimitLocked(outboxLimit, path, body)
+}
+
+func (s *Store) appendWithLimitLocked(limit int, path string, body any) error {
+	if len(s.data.Outbox) >= limit {
 		return errors.New("durable outbox is full; restore controller connectivity")
 	}
 	raw, err := json.Marshal(body)
@@ -627,7 +644,7 @@ func (s *Store) Begin(c Command, fingerprint string) (bool, error) {
 		return false, nil
 	}
 	record := CommandRecord{Fingerprint: fingerprint}
-	if c.Type == "script_start" || c.Type == "script_cancel" || c.Type == "workspace_files" || c.Type == "git_diff" || c.Type == "inspect" || c.Type == "inspect_cancel" || c.Type == "harness_sync" && (stringValue(c.Payload, "action") == "targets" || stringValue(c.Payload, "action") == "preview") {
+	if c.Type == "script_start" || c.Type == "script_cancel" || c.Type == "workspace_files" || c.Type == "workspace_diff" || c.Type == "workspace_probe" || c.Type == "git_diff" || c.Type == "inspect" || c.Type == "inspect_cancel" || c.Type == "harness_sync" && (stringValue(c.Payload, "action") == "targets" || stringValue(c.Payload, "action") == "preview") {
 		record.InspectionAt = time.Now().UnixNano()
 	}
 	s.data.Commands[c.ID] = record

@@ -199,10 +199,16 @@ func diffWorkspace(ctx context.Context, w workspaceDisk, roots ...string) (works
 			item.BaseBranch, item.BaseCommit = recorded.BaseBranch, recorded.BaseCommit
 			if archiveCommit.MatchString(item.BaseCommit) {
 				base = item.BaseCommit
+			}
+			if w.Kind == "branch" && w.OriginPath != "" && base != "HEAD" {
 				origin := workspaceRepoPath(w.OriginPath, rel)
 				if len(roots) > 0 {
-					if _, err := probeRepository(roots, origin); err != nil {
+					isGit, err := probeRepository(roots, origin)
+					if err != nil {
 						return result, err
+					}
+					if !isGit {
+						return result, &workspaceFailure{"ORIGIN_NOT_GIT", "Origin is no longer a Git repository.", map[string]any{"relPath": rel}}
 					}
 				}
 				current, err := workspaceGit(ctx, origin, "rev-parse", "--verify", "HEAD")

@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -302,6 +303,7 @@ func (a *ACP) receive(m map[string]any) {
 		}
 		key := "acp-" + randomID()
 		options := []any{}
+		seen := map[string]bool{}
 		allowed := map[string]string{}
 		ordered := []acpPermissionOption{}
 		raw, _ := params["options"].([]any)
@@ -311,13 +313,21 @@ func (a *ACP) receive(m map[string]any) {
 				continue
 			}
 			oid := stringValue(o, "optionId")
-			if oid == "" {
+			if oid == "" || seen[oid] {
 				continue
 			}
+			seen[oid] = true
 			platformOption := "option-" + randomID()
 			allowed[platformOption] = oid
 			ordered = append(ordered, acpPermissionOption{oid, stringValue(o, "kind")})
 			options = append(options, map[string]any{"id": platformOption, "name": stringValue(o, "name"), "kind": stringValue(o, "kind")})
+			if len(options) == 32 {
+				break
+			}
+		}
+		if encoded, err := json.Marshal(options); err != nil || len(encoded) > 128<<10 {
+			_ = a.wire.Reply(id, nil, map[string]any{"code": -32602, "message": "permission options exceed size limit"})
+			return
 		}
 		if len(options) == 0 {
 			_ = a.wire.Reply(id, nil, map[string]any{"code": -32602, "message": "permission request has no valid options"})

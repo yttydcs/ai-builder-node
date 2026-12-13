@@ -125,7 +125,22 @@ func TestM3ManagedCloneFetchWorktreeSubreposDiffCleanup(t *testing.T) {
 		t.Fatal("safe cleanup removed data", err)
 	}
 	cleanup.Payload["force"] = true
-	if err := r.cleanupGitWorktree(cleanup); err != nil {
+	cleanup.ID, cleanup.MachineID, cleanup.Type = "cleanup", "machine_m3", "worktree_cleanup"
+	cleanup.Payload["targetSessionId"] = "other"
+	if err := r.cleanupGitWorktree(cleanup); err == nil {
+		t.Fatal("cleanup ignored mismatched target session")
+	}
+	cleanup.Payload["targetSessionId"] = c.SessionID
+	cleanup.SessionID = ""
+	queue := make(chan Command, 1)
+	r.queues["#git-diff"] = queue
+	if err := r.dispatch(cleanup); err != nil {
+		t.Fatal(err)
+	}
+	if len(queue) != 1 {
+		t.Fatal("machine cleanup did not use Git queue")
+	}
+	if err := r.execute(<-queue); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(cwd); !os.IsNotExist(err) {

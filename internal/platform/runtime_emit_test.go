@@ -196,3 +196,36 @@ func TestEmitUntruncatedEventDataUnchanged(t *testing.T) {
 		})
 	}
 }
+
+func TestEmitSanitizesTextBeforeSplitting(t *testing.T) {
+	r := &Runtime{store: batchStore(t, "https://controller.invalid")}
+	prefix := strings.Repeat("a", 99996)
+	if err := r.emit("session-test", "assistant_delta", prefix+"\x00\xff\n\tz", nil); err != nil {
+		t.Fatal(err)
+	}
+	var body struct{ Events []Event }
+	if len(r.store.data.Outbox) != 1 || json.Unmarshal(r.store.data.Outbox[0].Body, &body) != nil || len(body.Events) != 1 || body.Events[0].Text != prefix+"\uFFFD\n\tz" {
+		t.Fatal("text was split or sanitized incorrectly")
+	}
+}
+
+func TestPermissionRequestDetailBudget(t *testing.T) {
+	large := strings.Repeat("\"\\界", 250000)
+	options := []any{map[string]any{"id": "allow", "name": "Allow"}}
+	data := map[string]any{"requestId": "req", "title": strings.Repeat("x", 2000), "options": options, "details": large, "toolCall": large, "params": large}
+	event := emitTestEvent(t, "permission_request", data)
+	raw, err := json.Marshal(event)
+	if err != nil || len(raw) > 256<<10 || event.Data["truncated"] != true {
+		t.Fatal(len(raw), err)
+	}
+	for _, key := range []string{"requestId", "title", "options"} {
+		if !reflect.DeepEqual(event.Data[key], data[key]) {
+			t.Fatal("changed permission field", key)
+		}
+	}
+	for _, key := range []string{"details", "toolCall", "params"} {
+		if stringValue(event.Data, key) == "" || data[key] != large {
+			t.Fatal("missing preview or modified original", key)
+		}
+	}
+}

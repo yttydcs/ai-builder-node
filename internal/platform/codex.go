@@ -741,14 +741,14 @@ func (c *Codex) approval(id any, params map[string]any, scoped bool) {
 		}
 		for _, raw := range available {
 			if obj, ok := raw.(map[string]any); ok {
-				if amend, hasAmend := obj["acceptWithExecpolicyAmendment"]; hasAmend {
+				if amend, hasAmend := obj["acceptWithExecpolicyAmendment"]; hasAmend && responses["acceptWithAmendment"] == nil {
 					responses["acceptWithAmendment"] = map[string]any{"decision": map[string]any{"acceptWithExecpolicyAmendment": amend}}
 					options = append(options, map[string]any{"id": "acceptWithAmendment", "name": "Allow similar commands", "kind": "allow_always"})
 				}
 				continue
 			}
 			decision, ok := raw.(string)
-			if !ok {
+			if !ok || responses[decision] != nil {
 				continue
 			}
 			name, kind := "", ""

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -553,5 +554,50 @@ func TestAutoApproveOrdersPendingPublicationAndResolution(t *testing.T) {
 		if len(sink.events) != 4 || sink.events[0].kind != "permission_request" || sink.events[1].data["status"] != "waiting_permission" || sink.events[2].kind != "permission_resolved" || sink.events[3].data["status"] != "running" {
 			t.Fatal(sink.events)
 		}
+	}
+}
+
+func TestACPRejectsOversizedPermissionOptions(t *testing.T) {
+	out := &approvalOutput{}
+	sink := newNativeSink()
+	a := &ACP{wire: &Wire{in: out}, emit: sink.emit, permissions: map[string]acpPermission{}}
+	options := []any{map[string]any{"optionId": "allow", "name": strings.Repeat("x", 1<<20)}}
+	a.receive(map[string]any{"id": "req", "method": "session/request_permission", "params": map[string]any{"options": options}})
+	if !bytes.Contains(out.Bytes(), []byte("permission options exceed size limit")) || len(sink.events) != 0 || len(a.permissions) != 0 {
+		t.Fatal("oversized options must receive an explicit RPC error without a pending approval")
+	}
+}
+
+func TestPermissionOptionsDeduplicatedAndBounded(t *testing.T) {
+	sink := newNativeSink()
+	a := &ACP{emit: sink.emit, permissions: map[string]acpPermission{}}
+	var options []any
+	for i := range 40 {
+		option := map[string]any{"optionId": fmt.Sprint(i), "kind": "allow_once"}
+		options = append(options, option, option)
+	}
+	a.receive(map[string]any{"id": "req", "method": "session/request_permission", "params": map[string]any{"options": options}})
+	data := sink.wait(t, "permission_request").data
+	p := a.permissions[stringValue(data, "requestId")]
+	shown := data["options"].([]any)
+	if len(shown) != 32 || len(p.options) != 32 {
+		t.Fatal(len(shown), len(p.options))
+	}
+	for i, option := range shown {
+		if p.options[stringValue(option.(map[string]any), "id")] != fmt.Sprint(i) {
+			t.Fatal("incorrect native mapping", i)
+		}
+	}
+
+	sink = newNativeSink()
+	c := &Codex{emit: sink.emit, permissions: map[string]codexPermission{}}
+	first := map[string]any{"acceptWithExecpolicyAmendment": "first"}
+	second := map[string]any{"acceptWithExecpolicyAmendment": "second"}
+	c.approval("req", map[string]any{"availableDecisions": []any{"accept", "accept", first, second}}, false)
+	data = sink.wait(t, "permission_request").data
+	responses := c.permissions[stringValue(data, "requestId")].responses
+	amendment := objectValue(responses, "acceptWithAmendment")
+	if len(data["options"].([]any)) != 2 || objectValue(amendment, "decision")["acceptWithExecpolicyAmendment"] != "first" {
+		t.Fatal("duplicate Codex decisions changed approval mapping")
 	}
 }

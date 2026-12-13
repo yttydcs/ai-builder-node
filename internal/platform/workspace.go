@@ -180,7 +180,8 @@ func (r *Runtime) workspaceOperation(ctx context.Context, c Command) (any, error
 }
 
 func skipWorkspaceEntry(name string) bool {
-	return skipWorkspaceDirectory(name) || strings.HasPrefix(name, ".aib-") || name == ".cache" || name == ".pytest_cache"
+	return strings.EqualFold(name, "System Volume Information") || strings.EqualFold(name, "$RECYCLE.BIN") ||
+		skipWorkspaceDirectory(name) || strings.HasPrefix(name, ".aib-") || name == ".cache" || name == ".pytest_cache"
 }
 
 func scanWorkspaceRepos(ctx context.Context, root string, roots ...string) ([]string, error) {
@@ -246,7 +247,7 @@ func scanWorkspaceRepos(ctx context.Context, root string, roots ...string) ([]st
 		}
 		for _, entry := range entries {
 			if entry.IsDir() && !skipWorkspaceEntry(entry.Name()) {
-				if err := scan(filepath.Join(dir, entry.Name()), depth+1); err != nil {
+				if err := scan(filepath.Join(dir, entry.Name()), depth+1); err != nil && !errors.Is(err, os.ErrPermission) {
 					return err
 				}
 			}
@@ -616,6 +617,13 @@ func (r *Runtime) deleteWorkspace(ctx context.Context, w workspaceDisk, force bo
 		diff, err := diffWorkspace(ctx, w, r.cfg.Roots...)
 		if err != nil {
 			return nil, err
+		}
+		rels := make([]string, 0, len(diff.Repos))
+		for _, repo := range diff.Repos {
+			rels = append(rels, repo.RelPath)
+		}
+		if !slices.Equal(rels, workspaceRepoRels(w)) {
+			return nil, &workspaceFailure{"WORKSPACE_DIRTY", "Workspace Git repository layout has changed. Save local repositories before deleting.", nil}
 		}
 		for _, repo := range diff.Repos {
 			if repo.Dirty {

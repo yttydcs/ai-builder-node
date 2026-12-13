@@ -398,3 +398,69 @@ func TestOutboxBatchUncertainOrUnauthorizedOutcomeNeverSplits(t *testing.T) {
 		}
 	})
 }
+
+func TestFullOutboxRestartSettlesOnce(t *testing.T) {
+	const base = "https://controller.invalid"
+	s := batchStore(t, base)
+	item := Outgoing{"/machines/machine-batch/sessions/old/events", json.RawMessage("{\"events\":[{\"type\":\"status\"}]}")}
+	for range 10000 {
+		s.data.Outbox = append(s.data.Outbox, item)
+	}
+	if _, err := s.Begin(Command{ID: "pending"}, strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetActive("active", true); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		s, err = OpenStore(s.path, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(s.data.Outbox) != 10002 || !bytes.Contains(s.data.Outbox[10000].Body, []byte("restarted")) || !bytes.Contains(s.data.Outbox[10001].Body, []byte("interrupted")) {
+			t.Fatal("incorrect recovery queue")
+		}
+	}
+	defer s.Close()
+	if !s.outboxFull() || s.Queue(item.Path, item.Body) == nil {
+		t.Fatal("normal enqueue used recovery capacity")
+	}
+	delivery, ok := s.nextDelivery()
+	if !ok || s.acknowledgeDelivery(delivery) != nil || s.outboxFull() {
+		t.Fatal("could not drain recovered queue")
+	}
+	if err := s.Queue(item.Path, item.Body); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkspaceInspectionHistory(t *testing.T) {
+	s := batchStore(t, "https://controller.invalid")
+	for _, kind := range []string{"workspace_diff", "workspace_probe", "workspace_delete"} {
+		c := Command{ID: kind, Type: kind, MachineID: "machine-batch"}
+		if _, err := s.Begin(c, strings.Repeat("a", 64)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Complete(c, map[string]any{"ok": true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 256 {
+		s.data.Commands[fmt.Sprint(i)] = CommandRecord{InspectionAt: time.Now().UnixNano(), Complete: true}
+	}
+	for _, kind := range []string{"workspace_diff", "workspace_probe", "workspace_delete"} {
+		if _, ok := s.data.Commands[kind]; !ok {
+			t.Fatal("pruned pending result", kind)
+		}
+		if err := s.Acknowledge(); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := s.data.Commands[kind]; ok != (kind == "workspace_delete") {
+			t.Fatal("unexpected retention", kind)
+		}
+	}
+}

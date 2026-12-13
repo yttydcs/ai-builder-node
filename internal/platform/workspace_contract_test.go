@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -498,5 +500,84 @@ func TestClusterSharedRWOAndExternalClaim(t *testing.T) {
 				t.Fatal("external claim was created")
 			}
 		})
+	}
+}
+
+func TestWorkspaceDeleteRejectsChangedRepoLayout(t *testing.T) {
+	r, w := workspaceFixture(t)
+	initWorkspaceFixture(t, filepath.Join(w.OriginPath, "registered"))
+	result, err := callWorkspace(t, r, "workspace_derive", w, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = result.(workspaceDisk)
+	local := filepath.Join(w.Path, "local")
+	initWorkspaceFixture(t, local)
+	if _, err := callWorkspace(t, r, "workspace_delete", w, nil); !workspaceErrorIs(err, "WORKSPACE_DIRTY") {
+		t.Fatal("accepted extra clean repository", err)
+	}
+	requireWorkspaceFile(t, local, "tracked.txt", "base\n")
+	for _, dir := range []string{"local", "registered"} {
+		if err := os.Rename(filepath.Join(w.Path, dir), filepath.Join(r.cfg.Roots[0], dir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := callWorkspace(t, r, "workspace_delete", w, nil); !workspaceErrorIs(err, "WORKSPACE_DIRTY") {
+		t.Fatal("accepted missing repository", err)
+	}
+	requireWorkspaceFile(t, r.cfg.Roots[0], "registered/tracked.txt", "base\n")
+}
+
+func TestWorkspaceDiffOriginChecks(t *testing.T) {
+	r, w := workspaceFixture(t)
+	base := initWorkspaceFixture(t, w.Path)
+	w.Repos = []workspaceRepo{{RelPath: ".", BaseCommit: base}}
+	main := w
+	main.Kind, main.OriginPath = "main", ""
+	if diff, err := diffWorkspace(t.Context(), main, r.cfg.Roots...); err != nil || !diff.Clean || len(diff.Repos) != 1 {
+		t.Fatal(diff, err)
+	}
+	if _, err := diffWorkspace(t.Context(), w, r.cfg.Roots...); !workspaceErrorIs(err, "ORIGIN_NOT_GIT") {
+		t.Fatal("expected non-Git origin error", err)
+	}
+}
+
+func TestScanWorkspaceReposSkipsSystemDirectories(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"System Volume Information", "$RECYCLE.BIN"} {
+		writeFirstClassWorkspaceFixture(t, filepath.Join(root, name, ".git"), "invalid")
+	}
+	if repos, err := scanWorkspaceRepos(t.Context(), root); err != nil || len(repos) != 0 {
+		t.Fatal(repos, err)
+	}
+}
+
+func TestScanWorkspaceReposPermissionDenied(t *testing.T) {
+	root := t.TempDir()
+	private := filepath.Join(root, "private")
+	if err := os.Mkdir(private, 0); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		// Unix mode bits do not restrict directory listing on Windows.
+		if out, err := exec.Command("icacls", private, "/deny", "*S-1-1-0:(RD)").CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+		defer func() {
+			if out, err := exec.Command("icacls", private, "/remove:d", "*S-1-1-0").CombinedOutput(); err != nil {
+				t.Error(err, string(out))
+			}
+		}()
+	} else {
+		defer os.Chmod(private, 0700)
+		if _, err := os.ReadDir(private); err == nil {
+			t.Skip("process can read mode 000 directories")
+		}
+	}
+	if _, err := scanWorkspaceRepos(t.Context(), private); !errors.Is(err, os.ErrPermission) {
+		t.Fatal("unreadable root should fail", err)
+	}
+	if _, err := scanWorkspaceRepos(t.Context(), root); err != nil {
+		t.Fatal(err)
 	}
 }
