@@ -602,3 +602,47 @@ func TestScanWorkspaceReposPermissionDenied(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestWorkspaceNestedProjectDeriveMergeAndDelete(t *testing.T) {
+	root, err := canonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := filepath.Join(root, "nested-app")
+	if err := os.Mkdir(origin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	initWorkspaceFixture(t, origin)
+	r := &Runtime{cfg: Config{Roots: []string{root}}}
+	w := workspaceDisk{
+		ID:                wsFixtureBranch,
+		Name:              "Nested Feature",
+		Kind:              "branch",
+		Path:              filepath.Join(origin, ".aib-workspaces", wsFixtureBranch),
+		OriginPath:        origin,
+		ParentWorkspaceID: wsFixtureParent,
+		BranchName:        "ws/nested-feature",
+	}
+	forged := w
+	forged.Path = filepath.Join(root, "other-app", ".aib-workspaces", wsFixtureBranch)
+	if r.managedBranchWorkspacePath(forged) {
+		t.Fatalf("forged nested branch path outside OriginPath should be rejected")
+	}
+
+	result, err := callWorkspace(t, r, "workspace_derive", w, nil)
+	if err != nil {
+		t.Fatalf("derive nested branch workspace: %v", err)
+	}
+	w = result.(workspaceDisk)
+	writeFirstClassWorkspaceFixture(t, filepath.Join(w.Path, "tracked.txt"), "nested-change\n")
+	commit := reviewArchiveCommit(t, w.Path, "nested feature")
+	if _, err := callWorkspace(t, r, "workspace_merge_back", w, nil); err != nil {
+		t.Fatalf("merge back nested branch workspace: %v", err)
+	}
+	if got := testArchiveGit(t, origin, "rev-parse", "HEAD"); got != commit {
+		t.Fatalf("origin HEAD = %s, want %s", got, commit)
+	}
+	if _, err := callWorkspace(t, r, "workspace_delete", w, nil); err != nil {
+		t.Fatalf("delete nested branch workspace: %v", err)
+	}
+}

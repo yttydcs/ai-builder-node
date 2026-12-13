@@ -384,6 +384,10 @@ func (r *Runtime) managedBranchWorkspacePath(w workspaceDisk) bool {
 		if len(parts) == 2 && parts[0] == ".aib-workspaces" || len(parts) == 4 && (parts[0] == "projects" || parts[0] == "personal") && parts[2] == "workspaces" {
 			return true
 		}
+		if len(parts) > 2 && parts[len(parts)-2] == ".aib-workspaces" && w.OriginPath != "" &&
+			sameWorkspaceDirectory(filepath.Dir(filepath.Dir(filepath.Clean(w.Path))), w.OriginPath) {
+			return true
+		}
 	}
 	return false
 }
