@@ -35,6 +35,10 @@ type PromptInput struct {
 	FileReferences []string
 }
 
+type steerableAdapter interface {
+	Steer(context.Context, PromptInput) error
+}
+
 type promptInputAdapter interface {
 	StartInput(context.Context, PromptInput) (<-chan error, error)
 }

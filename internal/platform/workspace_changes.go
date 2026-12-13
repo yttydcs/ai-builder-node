@@ -236,22 +236,26 @@ func diffWorkspace(ctx context.Context, w workspaceDisk, roots ...string) (works
 		if _, err := workspaceGit(ctx, dir, "rev-parse", "--verify", "HEAD"); err != nil {
 			base = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 		}
-		item.Stat, err = workspaceGit(ctx, dir, "diff", "--no-ext-diff", "--stat", base, "--")
-		if err != nil {
+		stat := gitDiffBuffer{limit: 1024}
+		if err := runGitTo(ctx, dir, nil, nil, &stat, "diff", "--no-ext-diff", "--stat", base, "--"); err != nil {
 			return result, err
 		}
-		patch, err := runGit(ctx, dir, nil, nil, "diff", "--no-ext-diff", "--binary", base, "--")
-		if err != nil {
-			return result, err
-		}
+		item.Stat = shortText(strings.TrimRight(stat.buffer.String(), "\r\n"), stat.limit)
+		result.Truncated = result.Truncated || stat.truncated
 		untracked, err := runGit(ctx, dir, nil, nil, "ls-files", "--others", "--exclude-standard", "-z")
 		if err != nil {
 			return result, err
 		}
 		if budget > 0 {
-			var buf gitDiffBuffer
-			_, _ = buf.Write([]byte(patch))
+			buf := gitDiffBuffer{limit: budget}
+			if err := runGitTo(ctx, dir, nil, nil, &buf, "diff", "--no-ext-diff", "--binary", base, "--"); err != nil {
+				return result, err
+			}
 			for _, name := range strings.Split(untracked, "\x00") {
+				if buf.buffer.Len() == budget && name != "" {
+					buf.truncated = true
+					break
+				}
 				if name != "" && safeArchiveRelative(name) {
 					appendUntrackedFileDiff(dir, name, &buf)
 				}
@@ -259,10 +263,9 @@ func diffWorkspace(ctx context.Context, w workspaceDisk, roots ...string) (works
 			item.Diff = shortText(buf.buffer.String(), budget)
 			result.Truncated = result.Truncated || buf.truncated || len(item.Diff) < buf.buffer.Len()
 			budget -= len(item.Diff)
-		} else if patch != "" || untracked != "" {
+		} else if item.Stat != "" || untracked != "" {
 			result.Truncated = true
 		}
-		item.Stat = shortText(item.Stat, 1024)
 		result.Clean = result.Clean && !item.Dirty && item.Ahead == 0
 		result.Repos = append(result.Repos, item)
 	}

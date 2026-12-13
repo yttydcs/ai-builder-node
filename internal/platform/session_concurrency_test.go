@@ -11,6 +11,83 @@ import (
 	"time"
 )
 
+func TestCodexSteerTurnEndsDuringRPC(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	disconnected := make(chan struct{})
+	wire := &Wire{in: writer, done: disconnected, pending: map[string]chan wireResponse{}}
+	c := &Codex{wire: wire, nativeID: "thread", turnID: "turn", turnDone: make(chan error, 1)}
+	result := make(chan error, 1)
+	go func() { result <- c.Steer(t.Context(), PromptInput{Text: "follow"}) }()
+	if _, err := reader.Read(make([]byte, 1024)); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	c.turnDone = nil
+	c.mu.Unlock()
+	close(disconnected)
+	if err := <-result; !errors.Is(err, errNoActiveNativeTurn) {
+		t.Fatal(err)
+	}
+}
+
+type steeringAdapter struct {
+	reclaimAdapter
+	active chan error
+	calls  []string
+}
+
+func (a *steeringAdapter) StartInput(_ context.Context, input PromptInput) (<-chan error, error) {
+	a.calls = append(a.calls, "start "+input.Text)
+	done := make(chan error)
+	if input.Text == "hold" {
+		a.active = done
+	} else {
+		close(done)
+	}
+	return done, nil
+}
+
+func (a *steeringAdapter) Steer(_ context.Context, input PromptInput) error {
+	a.calls = append(a.calls, "steer "+input.Text)
+	if input.Text == "race" {
+		close(a.active)
+		return errNoActiveNativeTurn
+	}
+	return nil
+}
+
+func TestRuntimeSteer(t *testing.T) {
+	r, cmd := reclaimRuntime(t, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	r.ctx = ctx
+	s := addReclaimSession(t, r, cmd.SessionID, time.Now())
+	a := &steeringAdapter{}
+	s.adapter = a
+	send := func(kind, text string) {
+		t.Helper()
+		if err := r.dispatch(Command{ID: text, MachineID: "machine-test", SessionID: cmd.SessionID, Type: kind, Payload: map[string]any{"text": text}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send("message", "hold")
+	send("steer", "follow")
+	send("steer", "race")
+	r.wg.Wait()
+	send("steer", "idle")
+	r.wg.Wait()
+	if got := strings.Join(a.calls, ", "); got != "start hold, steer follow, steer race, start race, start idle" {
+		t.Fatal(got)
+	}
+	for _, id := range []string{"hold", "follow", "race", "idle"} {
+		if result := r.store.data.Commands[id].Result; !boolValue(result, "ok") {
+			t.Fatal(id, result)
+		}
+	}
+}
+
 type stalledCodexInput struct {
 	approvalOutput
 	done chan struct{}

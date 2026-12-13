@@ -231,7 +231,7 @@ func (c *Codex) Open(ctx context.Context, resumeID string) (string, Capabilities
 			}
 		}
 	}
-	return id, Capabilities{Prompt: true, Interrupt: true, Permissions: true, Resume: true}, nil
+	return id, Capabilities{Prompt: true, Interrupt: true, Permissions: true, Resume: true, Steer: true}, nil
 }
 
 func (c *Codex) Prompt(ctx context.Context, text string) error {
@@ -465,6 +465,27 @@ func (c *Codex) startInput(ctx context.Context, prompt PromptInput, allowModelFa
 		completion <- result
 	}()
 	return completion, nil
+}
+
+func (c *Codex) Steer(ctx context.Context, prompt PromptInput) error {
+	c.mu.Lock()
+	w, id, turnID, done := c.wire, c.nativeID, c.turnID, c.turnDone
+	c.mu.Unlock()
+	if done == nil || turnID == "" {
+		return errNoActiveNativeTurn
+	}
+	input := codexAttachmentInput(c.cwd, prompt)
+	steerCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, err := w.Call(steerCtx, "turn/steer", map[string]any{"threadId": id, "expectedTurnId": turnID, "input": input})
+	if err != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.turnDone != done {
+			return errNoActiveNativeTurn
+		}
+	}
+	return err
 }
 
 func (c *Codex) Interrupt(ctx context.Context) error {

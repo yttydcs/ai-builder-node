@@ -528,6 +528,27 @@ func TestWorkspaceDeleteRejectsChangedRepoLayout(t *testing.T) {
 	requireWorkspaceFile(t, r.cfg.Roots[0], "registered/tracked.txt", "base\n")
 }
 
+func TestWorkspaceDiffTruncatesLargePatch(t *testing.T) {
+	r, w := workspaceFixture(t)
+	w.Kind, w.OriginPath = "main", ""
+	for _, name := range []string{"a", "b"} {
+		dir := filepath.Join(w.Path, name)
+		initWorkspaceFixture(t, dir)
+		writeFirstClassWorkspaceFixture(t, filepath.Join(dir, "tracked.txt"), strings.Repeat("change\n", 90000))
+	}
+	diff, err := diffWorkspace(t.Context(), w, r.cfg.Roots...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !diff.Truncated || diff.Clean || len(diff.Repos) != 2 {
+		t.Fatalf("truncated=%v clean=%v repos=%d", diff.Truncated, diff.Clean, len(diff.Repos))
+	}
+	first, second := diff.Repos[0], diff.Repos[1]
+	if !strings.HasPrefix(first.Diff, "diff --git") || len(first.Diff) != 384<<10 || second.Diff != "" || second.Stat == "" {
+		t.Fatalf("patch lengths %d, %d, second stat %q", len(first.Diff), len(second.Diff), second.Stat)
+	}
+}
+
 func TestWorkspaceDiffOriginChecks(t *testing.T) {
 	r, w := workspaceFixture(t)
 	base := initWorkspaceFixture(t, w.Path)

@@ -256,6 +256,14 @@ func sanitizeGitStderr(raw string) string {
 }
 
 func runGit(ctx context.Context, cwd string, env []string, input io.Reader, args ...string) (string, error) {
+	var out gitOutputBuffer
+	if err := runGitTo(ctx, cwd, env, input, &out, args...); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
+func runGitTo(ctx context.Context, cwd string, env []string, input io.Reader, out io.Writer, args ...string) error {
 	base := []string{"-c", "core.hooksPath=", "-c", "core.fsmonitor=false", "-c", "credential.helper=", "-C", cwd}
 	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
 	cmd.Env = env
@@ -263,17 +271,16 @@ func runGit(ctx context.Context, cwd string, env []string, input io.Reader, args
 		cmd.Env = gitEnvironment()
 	}
 	cmd.Stdin = input
-	var out gitOutputBuffer
 	var stderrBuf bytes.Buffer
-	cmd.Stdout = &out
+	cmd.Stdout = out
 	cmd.Stderr = &limitedWriter{w: &stderrBuf, limit: 4096}
 	if err := cmd.Run(); err != nil {
 		if detail := sanitizeGitStderr(stderrBuf.String()); detail != "" {
-			return "", fmt.Errorf("git %s failed: %w (%s)", args[0], err, detail)
+			return fmt.Errorf("git %s failed: %w (%s)", args[0], err, detail)
 		}
-		return "", fmt.Errorf("git %s failed: %w", args[0], err)
+		return fmt.Errorf("git %s failed: %w", args[0], err)
 	}
-	return out.String(), nil
+	return nil
 }
 
 type limitedWriter struct {
@@ -1169,13 +1176,14 @@ type GitDiff struct {
 }
 
 type gitDiffBuffer struct {
+	limit     int
 	buffer    bytes.Buffer
 	truncated bool
 }
 
 func (b *gitDiffBuffer) Write(p []byte) (int, error) {
 	n := len(p)
-	remaining := (256 << 10) - b.buffer.Len()
+	remaining := b.limit - b.buffer.Len()
 	if n > remaining {
 		b.truncated = true
 		p = p[:remaining]
@@ -1244,7 +1252,7 @@ func (r *Runtime) gitDiff(c Command) (GitDiff, error) {
 	if err != nil {
 		return result, err
 	}
-	var diff gitDiffBuffer
+	diff := gitDiffBuffer{limit: 256 << 10}
 	for _, repo := range repos {
 		result.IsGitRepo = true
 		hasHead := true

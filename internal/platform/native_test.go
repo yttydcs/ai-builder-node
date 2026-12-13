@@ -77,7 +77,7 @@ func TestCodexPublicProtocolLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id != "thread-native" || !caps.Prompt || !caps.Interrupt || !caps.Permissions || !caps.Resume || caps.Steer {
+	if id != "thread-native" || !caps.Prompt || !caps.Interrupt || !caps.Permissions || !caps.Resume || !caps.Steer {
 		t.Fatalf("unexpected open %q %+v", id, caps)
 	}
 	if err = adapter.Prompt(ctx, "你好 🖥️\u2028stream"); err != nil {
@@ -294,6 +294,33 @@ func TestNativeSetupHonorsCallerDeadline(t *testing.T) {
 	}
 }
 
+func TestCodexSteer(t *testing.T) {
+	adapter, _ := NewCodex(nativeProfile(t, "native-codex"), t.TempDir(), newNativeSink().emit)
+	t.Cleanup(func() { _ = adapter.Close() })
+	ctx := nativeContext(t)
+	if _, _, err := adapter.Open(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	c := adapter.(*Codex)
+	prompt := PromptInput{Text: "follow up", Attachments: []PromptAttachment{{MediaType: "image/png", Path: "test.png"}}}
+	if err := c.Steer(ctx, prompt); !errors.Is(err, errNoActiveNativeTurn) {
+		t.Fatal(err)
+	}
+	done, err := c.StartPrompt(ctx, "hold")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Steer(ctx, prompt); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Interrupt(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNativeSubmissionBarrierAllowsImmediateInterrupt(t *testing.T) {
 	for _, test := range []struct {
 		name, text string
@@ -447,6 +474,14 @@ func TestNativeProtocolPeer(t *testing.T) {
 				}
 				notify("item/agentMessage/delta", map[string]any{"threadId": nativeID, "delta": "echo:" + text})
 				complete("completed")
+			case "turn/steer":
+				input := arrayValue(params, "input")
+				if stringValue(params, "threadId") != nativeID || stringValue(params, "expectedTurnId") != turnID ||
+					len(input) != 2 || stringValue(input[0].(map[string]any), "text") != "follow up" ||
+					stringValue(input[1].(map[string]any), "path") != "test.png" {
+					os.Exit(18)
+				}
+				reply(request["id"], map[string]any{})
 			case "turn/interrupt":
 				if stringValue(params, "turnId") != turnID {
 					os.Exit(16)

@@ -32,6 +32,7 @@ type ownedSession struct {
 	turnHadProgress    bool
 	turnCtx            context.Context
 	turnCancel         context.CancelFunc
+	turnFinished       chan struct{}
 	lastErrorEvent     string
 	processExited      bool
 	autoApprove        bool
@@ -575,7 +576,7 @@ func (r *Runtime) sessionWorker(key string, queue chan Command) {
 				}
 				continue
 			}
-			if c.Type == "message" {
+			if c.Type == "message" || c.Type == "steer" {
 				var confirmed NativeConfigResult
 				future, err := r.beginPromptWithConfig(c, &confirmed)
 				if err != nil {
@@ -628,13 +629,13 @@ func (r *Runtime) completeCommandWithConfig(c Command, err error, report bool, c
 		result["configResult"] = confirmed
 	}
 	var configurationError *nativeConfigurationError
-	if (c.Type == "open" || c.Type == "message") && errors.As(err, &configurationError) {
+	if (c.Type == "open" || c.Type == "message" || c.Type == "steer") && errors.As(err, &configurationError) {
 		result["configResult"] = configurationError.Result
 	}
 	if err != nil {
 		result["error"] = shortText(err.Error(), 2048)
 		var failure *AccountFailureInfo
-		if c.Type == "open" || c.Type == "message" {
+		if c.Type == "open" || c.Type == "message" || c.Type == "steer" {
 			var turnError *accountTurnError
 			if errors.As(err, &turnError) {
 				failure = turnError.info
@@ -670,7 +671,7 @@ func (r *Runtime) execute(c Command) error {
 		return r.open(c)
 	case "inspect_cancel":
 		return r.cancelInspection(c)
-	case "message":
+	case "message", "steer":
 		return r.prompt(c)
 	case "set_auto_approve":
 		if err := payloadKeys(c.Payload, "autoApprove"); err != nil {
@@ -1312,6 +1313,64 @@ func (r *Runtime) beginPromptWithConfig(c Command, confirmed *NativeConfigResult
 		r.mu.Unlock()
 		return nil, errors.New("Node is restarting for an update")
 	}
+	var promptInput PromptInput
+	prepare := func() error {
+		if enabled, ok := c.Payload["autoApprove"].(bool); ok {
+			if _, _, err := s.setAutoApprove(r.ctx, enabled); err != nil {
+				return err
+			}
+		}
+		staged, err := r.stageAttachments(s.ctx, c, attachments)
+		if err != nil {
+			return err
+		}
+		stagedSkills, err := r.stageCloudSkills(s.ctx, c, cloudSkills)
+		if err != nil {
+			return err
+		}
+		promptText := formatCloudSkillsPrompt(text, stagedSkills)
+		if s.workspaceGrounding != "" {
+			promptText = s.workspaceGrounding + "\n\n" + promptText
+		}
+		if !boolValue(c.Payload, "controllerMessage") {
+			var data map[string]any
+			if len(attachments) > 0 {
+				data = map[string]any{"attachments": attachments}
+			}
+			if err := r.emit(c.SessionID, "user_message", text, data); err != nil {
+				return err
+			}
+		}
+		promptInput = PromptInput{Text: promptText, ModelID: modelID, SkillIDs: skillIDs, ConfigOptions: configOptions, Attachments: staged, FileReferences: fileReferences}
+		return nil
+	}
+	steerer, canSteer := s.adapter.(steerableAdapter)
+	steering := c.Type == "steer" && s.busy && canSteer
+	if steering {
+		finished := s.turnFinished
+		r.mu.Unlock()
+		if err := prepare(); err != nil {
+			return nil, err
+		}
+		if err := steerer.Steer(s.ctx, promptInput); err == nil {
+			done := make(chan error)
+			close(done)
+			return done, nil
+		} else if !errors.Is(err, errNoActiveNativeTurn) {
+			return nil, err
+		}
+		// Native completion can precede the runtime's archive and idle event.
+		select {
+		case <-finished:
+		case <-s.ctx.Done():
+			return nil, s.ctx.Err()
+		}
+		r.mu.Lock()
+		if s.closed || r.sessions[c.SessionID] != s || r.updating {
+			r.mu.Unlock()
+			return nil, errors.New("session is no longer available")
+		}
+	}
 	if s.busy {
 		r.mu.Unlock()
 		return nil, errors.New("one prompt is already running; interrupt or wait before sending another")
@@ -1319,6 +1378,8 @@ func (r *Runtime) beginPromptWithConfig(c Command, confirmed *NativeConfigResult
 	turnCtx, turnCancel := context.WithCancel(s.ctx)
 	s.turnCtx, s.turnCancel = turnCtx, turnCancel
 	s.busy = true
+	finished := make(chan struct{})
+	s.turnFinished = finished
 	s.turnHadProgress, s.lastErrorEvent = false, ""
 	s.lastActive = time.Now()
 	r.mu.Unlock()
@@ -1336,6 +1397,7 @@ func (r *Runtime) beginPromptWithConfig(c Command, confirmed *NativeConfigResult
 			s.lastErrorEvent = ""
 		}
 		s.busy = false
+		s.turnFinished = nil
 		s.turnCtx, s.turnCancel = nil, nil
 		s.lastActive = time.Now()
 		closed := s.closed || s.processExited
@@ -1343,57 +1405,36 @@ func (r *Runtime) beginPromptWithConfig(c Command, confirmed *NativeConfigResult
 		if !closed && classifyAccountFailure(err, "", false) == nil {
 			_ = r.emit(c.SessionID, "status", "", map[string]any{"status": "idle"})
 		}
+		close(finished)
 		return err
 	}
-	if enabled, ok := c.Payload["autoApprove"].(bool); ok {
-		if _, _, err := s.setAutoApprove(r.ctx, enabled); err != nil {
-			return nil, finish(err)
-		}
-	}
-	staged, err := r.stageAttachments(s.ctx, c, attachments)
-	if err != nil {
-		return nil, finish(err)
-	}
-	stagedSkills, err := r.stageCloudSkills(s.ctx, c, cloudSkills)
-	if err != nil {
-		return nil, finish(err)
-	}
-	promptText := formatCloudSkillsPrompt(text, stagedSkills)
-	if s.workspaceGrounding != "" {
-		promptText = s.workspaceGrounding + "\n\n" + promptText
-	}
-	if !boolValue(c.Payload, "controllerMessage") {
-		var data map[string]any
-		if len(attachments) > 0 {
-			data = map[string]any{"attachments": attachments}
-		}
-		if err := r.emit(c.SessionID, "user_message", text, data); err != nil {
+	if !steering {
+		if err := prepare(); err != nil {
 			return nil, finish(err)
 		}
 	}
 	if err := r.emit(c.SessionID, "status", "", map[string]any{"status": "running"}); err != nil {
 		return nil, finish(err)
 	}
-	promptInput := PromptInput{Text: promptText, ModelID: modelID, SkillIDs: skillIDs, ConfigOptions: configOptions, Attachments: staged, FileReferences: fileReferences}
 	var future <-chan error
 	if advanced, ok := s.adapter.(promptInputAdapter); ok {
 		future, err = advanced.StartInput(s.ctx, promptInput)
-	} else if len(staged) > 0 || len(fileReferences) > 0 {
+	} else if len(promptInput.Attachments) > 0 || len(fileReferences) > 0 {
 		err = errors.New("Harness does not support attachment or file reference inputs")
 	} else if configOptions != nil {
 		if advanced, ok := s.adapter.(configuredMessageAdapter); ok {
-			future, err = advanced.StartConfiguredMessage(s.ctx, promptText, modelID, skillIDs, configOptions)
+			future, err = advanced.StartConfiguredMessage(s.ctx, promptInput.Text, modelID, skillIDs, configOptions)
 		} else {
 			err = errors.New("Harness does not support native configuration inputs")
 		}
 	} else if modelID != "" || len(skillIDs) > 0 {
 		if advanced, ok := s.adapter.(advancedAdapter); ok {
-			future, err = advanced.StartMessage(s.ctx, promptText, modelID, skillIDs)
+			future, err = advanced.StartMessage(s.ctx, promptInput.Text, modelID, skillIDs)
 		} else {
 			err = errors.New("Harness does not support selected model or skill inputs")
 		}
 	} else {
-		future, err = s.adapter.StartPrompt(s.ctx, promptText)
+		future, err = s.adapter.StartPrompt(s.ctx, promptInput.Text)
 	}
 	if err == nil {
 		s.workspaceGrounding = ""
