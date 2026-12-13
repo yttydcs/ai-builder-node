@@ -469,15 +469,23 @@ func (c *Codex) startInput(ctx context.Context, prompt PromptInput, allowModelFa
 
 func (c *Codex) Interrupt(ctx context.Context) error {
 	c.mu.Lock()
-	w, id, turnID, active := c.wire, c.nativeID, c.turnID, c.turnDone != nil
+	w, id, turnID, done := c.wire, c.nativeID, c.turnID, c.turnDone
 	c.mu.Unlock()
-	if !active {
+	if done == nil {
 		return errNoActiveNativeTurn
 	}
 	if turnID == "" {
 		return errors.New("Codex turn is still starting; retry interrupt shortly")
 	}
 	_, err := w.Call(ctx, "turn/interrupt", map[string]any{"threadId": id, "turnId": turnID})
+	if errors.Is(err, context.DeadlineExceeded) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.turnDone != done {
+			return nil
+		}
+		return fmt.Errorf("Codex turn/interrupt timed out: %w", err)
+	}
 	return err
 }
 

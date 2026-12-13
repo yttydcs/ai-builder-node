@@ -37,9 +37,10 @@ func normalizePermissionTitle(raw string) string {
 }
 
 type acpPermission struct {
-	rpcID   any
-	options map[string]string
-	ordered []acpPermissionOption
+	published chan struct{}
+	rpcID     any
+	options   map[string]string
+	ordered   []acpPermissionOption
 }
 type acpPermissionOption struct{ nativeOptionID, kind string }
 
@@ -58,6 +59,7 @@ type ACP struct {
 	nativeID        string
 	mu              sync.Mutex
 	permissions     map[string]acpPermission
+	permissionEpoch uint64
 	closing         atomic.Bool
 	options         SessionOptions
 	models          []NativeModel
@@ -193,7 +195,14 @@ func (a *ACP) startPromptInput(ctx context.Context, input PromptInput) (<-chan e
 		return nil, err
 	}
 	done := make(chan error, 1)
-	go func() { result := <-future; done <- result.err }()
+	go func() {
+		result := <-future
+		a.mu.Lock()
+		a.permissionEpoch++
+		clear(a.permissions)
+		a.mu.Unlock()
+		done <- result.err
+	}()
 	return done, nil
 }
 func (a *ACP) Interrupt(ctx context.Context) error {
@@ -205,6 +214,7 @@ func (a *ACP) Interrupt(ctx context.Context) error {
 	}
 	a.mu.Lock()
 	pending := a.permissions
+	a.permissionEpoch++
 	a.permissions = map[string]acpPermission{}
 	a.mu.Unlock()
 	for id, p := range pending {
@@ -217,8 +227,17 @@ func (a *ACP) Interrupt(ctx context.Context) error {
 	}
 	return nil
 }
-func (a *ACP) Permission(_ context.Context, id, option string) error {
+func (a *ACP) Permission(ctx context.Context, id, option string) error {
 	a.mu.Lock()
+	if published := a.permissions[id].published; published != nil {
+		a.mu.Unlock()
+		select {
+		case <-published:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		a.mu.Lock()
+	}
 	p, ok := a.permissions[id]
 	nativeOption, offered := p.options[option]
 	if !ok || !offered {
@@ -226,8 +245,17 @@ func (a *ACP) Permission(_ context.Context, id, option string) error {
 		return errors.New("permission request or offered option is no longer available")
 	}
 	delete(a.permissions, id)
+	epoch := a.permissionEpoch
 	a.mu.Unlock()
+	return a.replyPermission(id, p, nativeOption, epoch)
+}
+func (a *ACP) replyPermission(id string, p acpPermission, nativeOption string, epoch uint64) error {
 	if err := a.wire.Reply(p.rpcID, map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": nativeOption}}, nil); err != nil {
+		a.mu.Lock()
+		if !a.closing.Load() && a.permissionEpoch == epoch {
+			a.permissions[id] = p
+		}
+		a.mu.Unlock()
 		return err
 	}
 	return a.emit("permission_resolved", "", map[string]any{"requestId": id})
@@ -340,6 +368,8 @@ func (a *ACP) receive(m map[string]any) {
 			_ = a.wire.Reply(id, map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": chosen}}, nil)
 			return
 		}
+		p.published = make(chan struct{})
+		a.permissions[key] = p
 		a.mu.Unlock()
 		title := normalizePermissionTitle(stringValue(objectValue(params, "toolCall"), "title"))
 		if title == "" {
@@ -348,21 +378,25 @@ func (a *ACP) receive(m map[string]any) {
 		_ = a.emit("permission_request", "", map[string]any{"requestId": key, "title": title, "options": options, "details": objectValue(params, "toolCall")})
 		_ = a.emit("status", "", map[string]any{"status": "waiting_permission"})
 		a.mu.Lock()
+		close(p.published)
+		if _, pending := a.permissions[key]; !pending {
+			a.mu.Unlock()
+			return
+		}
+		p.published = nil
 		chosen := p.autoApproveOption()
 		if !a.autoApprove || chosen == "" {
 			a.permissions[key] = p
 			a.mu.Unlock()
 			return
 		}
+		delete(a.permissions, key)
+		epoch := a.permissionEpoch
 		a.mu.Unlock()
-		if err := a.wire.Reply(id, map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": chosen}}, nil); err != nil {
-			a.mu.Lock()
-			a.permissions[key] = p
-			a.mu.Unlock()
+		if err := a.replyPermission(key, p, chosen, epoch); err != nil {
 			_ = a.emit("error", err.Error(), nil)
 			return
 		}
-		_ = a.emit("permission_resolved", "", map[string]any{"requestId": key})
 		a.mu.Lock()
 		remaining := len(a.permissions)
 		a.mu.Unlock()
@@ -397,9 +431,10 @@ func (a *ACP) SetAutoApprove(ctx context.Context, enabled bool) (resolved int, r
 	toReply := []pendingReply{}
 	a.mu.Lock()
 	a.autoApprove = enabled
+	epoch := a.permissionEpoch
 	if enabled {
 		for key, p := range a.permissions {
-			if p.autoApproveOption() != "" {
+			if p.published == nil && p.autoApproveOption() != "" {
 				toReply = append(toReply, pendingReply{key, p})
 				delete(a.permissions, key)
 			}
@@ -411,8 +446,10 @@ func (a *ACP) SetAutoApprove(ctx context.Context, enabled bool) (resolved int, r
 	defer func() {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		for _, item := range toReply {
-			a.permissions[item.key] = item.permission
+		if !a.closing.Load() && a.permissionEpoch == epoch {
+			for _, item := range toReply {
+				a.permissions[item.key] = item.permission
+			}
 		}
 		remaining = len(a.permissions)
 	}()

@@ -75,6 +75,7 @@ type Runtime struct {
 	ctx                 context.Context
 	wg                  sync.WaitGroup
 	queues              map[string]chan Command
+	sessionPending      map[string]int
 	discoveryMu         sync.RWMutex
 	discovered          map[string]Harness
 	probe               func([]HarnessConfig) []Harness
@@ -443,7 +444,14 @@ func (r *Runtime) dispatch(c Command) error {
 		queue = make(chan Command, 256)
 		r.queues[queueKey] = queue
 		r.wg.Add(1)
-		go r.sessionWorker(queue)
+		go r.sessionWorker(queueKey, queue)
+	}
+	// Count senders before unlocking so a full queue can drain without holding mu.
+	if !strings.HasPrefix(queueKey, "#") {
+		if r.sessionPending == nil {
+			r.sessionPending = make(map[string]int)
+		}
+		r.sessionPending[queueKey]++
 	}
 	r.mu.Unlock()
 	select {
@@ -453,7 +461,7 @@ func (r *Runtime) dispatch(c Command) error {
 		return r.ctx.Err()
 	}
 }
-func (r *Runtime) sessionWorker(queue <-chan Command) {
+func (r *Runtime) sessionWorker(key string, queue chan Command) {
 	defer r.wg.Done()
 	for {
 		select {
@@ -572,7 +580,7 @@ func (r *Runtime) sessionWorker(queue <-chan Command) {
 				future, err := r.beginPromptWithConfig(c, &confirmed)
 				if err != nil {
 					r.completeCommandWithConfig(c, err, false, confirmed)
-					continue
+					break
 				}
 				r.wg.Add(1)
 				go func(c Command) {
@@ -593,7 +601,22 @@ func (r *Runtime) sessionWorker(queue <-chan Command) {
 				r.completeCommand(c, err, false)
 			}
 		}
+		if !strings.HasPrefix(key, "#") && r.releaseSessionCommand(key, queue) {
+			return
+		}
 	}
+}
+func (r *Runtime) releaseSessionCommand(key string, queue chan Command) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sessionPending[key]--
+	if r.sessionPending[key] > 0 {
+		return false
+	}
+	delete(r.sessionPending, key)
+	delete(r.queues, key)
+	close(queue)
+	return true
 }
 func (r *Runtime) completeCommand(c Command, err error, report bool) {
 	r.completeCommandWithConfig(c, err, report, NativeConfigResult{})
@@ -722,7 +745,9 @@ func (r *Runtime) execute(c Command) error {
 			cancelTurn()
 		}
 		r.mu.Unlock()
-		err = s.adapter.Interrupt(r.ctx)
+		ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
+		defer cancel()
+		err = s.adapter.Interrupt(ctx)
 		if cancelTurn != nil && errors.Is(err, errNoActiveNativeTurn) {
 			return nil
 		}
