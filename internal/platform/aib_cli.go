@@ -45,7 +45,9 @@ Usage:
   aib case child PARENT --file JSON
   aib case delegate --project ID --file JSON
   aib case report [--case CASE_ID] --summary TEXT [--commit SHA] [--findings-file JSON]
+  aib case protocols [--format json|text]
   aib case handoff --title TEXT --objective TEXT --protocol ID [--workspace ID]
+  aib case handoff --file plan.json [--title TEXT] [--objective TEXT] [--protocol ID] [--workspace ID]
   aib automation discover [--project ID | --personal | --system] [--kind KIND] [--cursor CURSOR] [--limit N]
   aib automation validate|dry-run|apply --file JSON_OR_STDIN
   aib automation rollback --target-version N --expected-version M [--project ID | --personal | --system]

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -77,6 +78,10 @@ func cleanHead(ctx context.Context, dir, branch string) (string, error) {
 	return strings.TrimSpace(head), err
 }
 
+func caseGitCommand(c Command) bool {
+	return c.Type == "case_prepare" || c.Type == "case_merge" || c.Type == "git_diff" && c.Payload["caseExecution"] != nil
+}
+
 func (r *Runtime) caseGit(c Command) (caseGitResult, error) {
 	r.gitMu.Lock()
 	defer r.gitMu.Unlock()
@@ -90,7 +95,12 @@ func (r *Runtime) caseGit(c Command) (caseGitResult, error) {
 	if c.SessionID != "" || x.CaseID == "" || !safeID.MatchString(out.WorkspaceID) {
 		return out, errors.New("invalid Case machine command")
 	}
-	if err = payloadKeys(c.Payload, "caseExecution", "workspaceId", "cwd", "baseCommit", "expectedHead", "candidateCommit"); err != nil {
+	if c.Type == "case_prepare" {
+		err = payloadKeys(c.Payload, "caseExecution", "workspaceId", "cwd", "baseCommit", "worktreeDir", "worktreePath", "branch", "candidateCommit")
+	} else {
+		err = payloadKeys(c.Payload, "caseExecution", "workspaceId", "cwd", "baseCommit", "expectedHead", "candidateCommit")
+	}
+	if err != nil {
 		return out, err
 	}
 	dir, err := AllowedDirectory(r.cfg.Roots, stringValue(c.Payload, "cwd"))
@@ -107,6 +117,9 @@ func (r *Runtime) caseGit(c Command) (caseGitResult, error) {
 		return out, errors.New("expected repository root")
 	}
 	out.Branch = "aib/case-" + x.CaseID
+	if c.Type == "case_prepare" {
+		return r.prepareCase(ctx, dir, c.Payload, out)
+	}
 	head, err := cleanHead(ctx, dir, out.Branch)
 	if err != nil {
 		return out, err
@@ -190,5 +203,90 @@ func (r *Runtime) caseGit(c Command) (caseGitResult, error) {
 		return out, errors.New("HEAD changed during observation")
 	}
 	out.Head, out.Clean = head, true
+	return out, nil
+}
+
+func (r *Runtime) prepareCase(ctx context.Context, origin string, payload map[string]any, out caseGitResult) (caseGitResult, error) {
+	container := filepath.Join(origin, ".aib-worktrees")
+	target := filepath.Join(container, out.Execution.CaseID)
+	// The controller also sends worktreePath and the expected branch.
+	if branch, ok := payload["branch"]; ok && branch != out.Branch {
+		return out, errors.New("unexpected Case branch")
+	}
+	if candidate, ok := payload["candidateCommit"]; ok && candidate != "" {
+		return out, errors.New("case_prepare cannot specify a candidateCommit")
+	}
+	v, specified := payload["worktreeDir"]
+	if path, ok := payload["worktreePath"]; ok {
+		if specified {
+			return out, errors.New("specify only one of worktreeDir and worktreePath")
+		}
+		v, specified = path, true
+	}
+	if specified {
+		path, ok := v.(string)
+		if !ok || !filepath.IsAbs(path) {
+			return out, errors.New("worktreeDir must be an absolute path")
+		}
+		target = filepath.Clean(path)
+	}
+	if rel, ok := pathWithin(container, target); !ok || rel == "." {
+		return out, errors.New("worktreeDir must be strictly inside .aib-worktrees")
+	}
+	if err := syncCheckPath(target); err != nil {
+		return out, fmt.Errorf("unsafe worktreeDir: %w", err)
+	}
+	ref := "HEAD"
+	if v, ok := payload["baseCommit"]; ok && v != "" {
+		sha, ok := v.(string)
+		if !ok || !caseCommit(sha) {
+			return out, errors.New("baseCommit must be a full commit SHA")
+		}
+		ref = sha
+	}
+	base, err := runGit(ctx, origin, nil, nil, "rev-parse", "--verify", ref+"^{commit}")
+	if err != nil {
+		return out, err
+	}
+	out.Base = strings.TrimSpace(base)
+	if ref != "HEAD" && !strings.EqualFold(ref, out.Base) {
+		return out, errors.New("baseCommit must identify a commit directly")
+	}
+	if err = r.excludeGitPath(ctx, origin, ".aib-worktrees/"); err != nil {
+		return out, err
+	}
+	if _, err = os.Lstat(target); errors.Is(err, os.ErrNotExist) {
+		if _, err = r.gitDirectory(filepath.Dir(target)); err != nil {
+			return out, err
+		}
+		if _, err = runGit(ctx, origin, nil, nil, "worktree", "add", "-b", out.Branch, target, out.Base); err != nil {
+			return out, err
+		}
+	} else if err != nil {
+		return out, err
+	} else {
+		// A matching branch name in an unrelated nested repository is not a retry.
+		list, err := runGit(ctx, origin, nil, nil, "worktree", "list", "--porcelain", "-z")
+		if err != nil {
+			return out, err
+		}
+		if !slices.Contains(strings.Split(list, "\x00"), "worktree "+filepath.ToSlash(target)) {
+			return out, errors.New("worktreeDir is not a registered worktree of the origin")
+		}
+	}
+	dir, err := AllowedDirectory(r.cfg.Roots, target)
+	if err != nil {
+		return out, err
+	}
+	out.Head, err = cleanHead(ctx, dir, out.Branch)
+	if err != nil {
+		return out, err
+	}
+	if out.Base != out.Head {
+		if _, err = runGit(ctx, dir, nil, nil, "merge-base", "--is-ancestor", out.Base, out.Head); err != nil {
+			return out, fmt.Errorf("Case worktree does not descend from baseCommit: %w", err)
+		}
+	}
+	out.Clean = true
 	return out, nil
 }

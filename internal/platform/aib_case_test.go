@@ -184,3 +184,72 @@ func TestAIBCaseShowReadsLargeReportHistory(t *testing.T) {
 		t.Fatalf("ordinary response limit changed: %v", err)
 	}
 }
+
+func TestCaseProtocolsAndTreeHandoff(t *testing.T) {
+	token := "asess_" + strings.Repeat("x", 32)
+	t.Setenv("AIB_SESSION_TOKEN", token)
+	t.Setenv("AIB_RUNTIME_RELAY_KEY", "")
+	const protocols = `{"protocols":[{"id":"tree/v1","autonomy":"full","requiresCode":true,"supportsPreplannedChildren":true,"entry":"plan","nodes":["plan","verify"]}]}`
+	const tree = `{"protocolId":"tree/v1","title":"old","objective":"ship","children":[{"key":"a","title":"A","objective":"first","protocolId":"task"},{"key":"b","title":"B","objective":"second","protocolId":"tree/v1","dependsOn":["a"],"children":[{"key":"c","title":"C","objective":"test","protocolId":"task"}]}]}`
+	file := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(file, []byte(tree), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var want map[string]any
+	if err := json.Unmarshal([]byte(tree), &want); err != nil {
+		t.Fatal(err)
+	}
+	want["title"], want["workspaceId"] = "new", "ws"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			t.Error("missing session token")
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v1/runtime/cases/protocols":
+			io.WriteString(w, protocols)
+		case "POST /api/v1/runtime/cases/handoff":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			if reflect.DeepEqual(body, want) {
+				w.WriteHeader(201)
+				io.WriteString(w, `{"case":{"id":"case_created"}}`)
+			} else {
+				if body["title"] != "old" || body["children"] == nil {
+					t.Error(body)
+				}
+				w.WriteHeader(202)
+				io.WriteString(w, `{"mode":"proposal_pending","proposalId":"p1"}`)
+			}
+		default:
+			t.Error(r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("AIB_RUNTIME_ENDPOINT", server.URL)
+	run := func(args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := RunAIB(t.Context(), append([]string{"case"}, args...), nil, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	got := run("protocols", "--format", "text")
+	for _, field := range []string{"tree/v1", "autonomy", "full", "requiresCode=true", "supportsPreplannedChildren=true", "entry", "plan", "nodes", "verify"} {
+		if !strings.Contains(got, field) {
+			t.Fatal(got)
+		}
+	}
+	if got := run("protocols", "--format", "json"); !json.Valid([]byte(got)) || !strings.Contains(got, "tree/v1") {
+		t.Fatal(got)
+	}
+	if got := run("handoff", "--file", file, "--title", "new", "--workspace", "ws"); !strings.Contains(got, "case_created") {
+		t.Fatal(got)
+	}
+	if got := run("handoff", "--file", file, "--format", "json"); !json.Valid([]byte(got)) || !strings.Contains(got, "proposal_pending") || !strings.Contains(got, "click Confirm") || !strings.Contains(got, "p1") {
+		t.Fatal(got)
+	}
+}

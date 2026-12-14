@@ -70,4 +70,11 @@ Honor live project roles, directory boundaries and device confirmation requireme
 
 ## 后台事项
 
-用 `aib case list`、`aib case show CASE_ID`、`aib case events CASE_ID --after-seq N` 查看事项。用 `aib case handoff --protocol ID --title TEXT --objective TEXT` 交接任务。执行会话用 `aib case report --summary TEXT [--commit SHA] [--findings-file JSON]` 提交声明。平台独立验证证据。授权后可用 `aib case child PARENT --file JSON` 或 `aib case delegate --project ID --file JSON`。配置会话可用 `aib automation discover` 及 `validate`、`dry-run`、`apply`，后三项用 `--file JSON` 提供完整请求。
+与用户确认需求后，如用户要求后台执行或拆分里程碑：
+
+1. 先运行 `aib case protocols` 查看当前项目可用的协议。
+2. 单项任务用 `aib case handoff --protocol ID --title TEXT --objective TEXT`。
+3. 多个里程碑时，根据完整对话直接设计任务树，选择支持预先规划子项的父协议。将 `protocolId`、`title`、`objective`、可选的 `workspaceId` 和 `children` 写入 plan.json。每个子项包含 `key`、`title`、`objective`、`protocolId` 和引用依赖项 key 的 `dependsOn` 数组，可递归包含 `children`。运行 `aib case handoff --file plan.json`。
+4. 未开启自动批准时，返回 `proposal_pending` 表示正在等待确认。简短提醒用户点击聊天卡片中的“确认”。
+
+用 `aib case list`、`aib case show CASE_ID`、`aib case events CASE_ID --after-seq N` 查看事项。执行会话用 `aib case report --summary TEXT [--commit SHA] [--findings-file JSON]` 提交声明。平台独立验证证据。授权后可用 `aib case child PARENT --file JSON` 或 `aib case delegate --project ID --file JSON`。配置会话可用 `aib automation discover` 及 `validate`、`dry-run`、`apply`，后三项用 `--file JSON` 提供完整请求。

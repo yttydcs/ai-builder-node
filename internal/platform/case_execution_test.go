@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,19 +14,29 @@ import (
 
 func TestCaseExecutionMergeAndDiff(t *testing.T) {
 	m3Home(t)
-	dir, err := canonicalDirectory(t.TempDir())
+	origin, err := canonicalDirectory(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	m3Repo(t, dir)
-	git := func(args ...string) string { return strings.TrimSpace(m1Git(t, dir, args...)) }
+	m3Repo(t, origin)
+	git := func(args ...string) string { return strings.TrimSpace(m1Git(t, origin, args...)) }
 	base := git("rev-parse", "HEAD")
-	git("switch", "-c", "aib/case-case_parent")
 	git("mv", "file.txt", "new.txt")
 	child := git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit-tree", git("write-tree"), "-p", base, "-m", "accepted")
 	git("reset", "--hard", base)
-	r := &Runtime{ctx: context.Background(), cfg: Config{Roots: []string{dir}}}
+	r := &Runtime{ctx: context.Background(), cfg: Config{Roots: []string{origin}}}
 	x := caseExecution{"case_parent", 1, 2, "verify"}
+	prepare := Command{Type: "case_prepare", Payload: map[string]any{"caseExecution": x, "workspaceId": "workspace_test", "cwd": origin}}
+	dir := filepath.Join(origin, ".aib-worktrees", x.CaseID)
+	for range 2 {
+		g, err := r.caseGit(prepare)
+		if err != nil || !g.Clean || g.Base != base || g.Head != base || g.Branch != "aib/case-case_parent" || g.Execution != x || g.WorkspaceID != "workspace_test" {
+			t.Fatal(g, err)
+		}
+	}
+	if status := m1Git(t, origin, "status", "--porcelain"); strings.TrimSpace(status) != "" {
+		t.Fatal(status)
+	}
 	c := Command{Type: "case_merge", Payload: map[string]any{"caseExecution": x, "workspaceId": "workspace_test", "cwd": dir, "expectedHead": base, "candidateCommit": child}}
 	c.SessionID = "session_wrong"
 	if _, err := r.caseGit(c); err == nil {
@@ -195,5 +206,66 @@ func TestAIBAutomationHumanRollback(t *testing.T) {
 	t.Setenv("AIB_RUNTIME_ENDPOINT", srv.URL)
 	if err := RunAIB(t.Context(), []string{"automation", "rollback", "--project", "p", "--target-version", "1", "--expected-version", "2"}, nil, io.Discard); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCasePreparePathsAndScript(t *testing.T) {
+	m3Home(t)
+	root, err := canonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := filepath.Join(root, "repo")
+	m3Repo(t, origin)
+	base := strings.TrimSpace(m1Git(t, origin, "rev-parse", "HEAD"))
+	x := caseExecution{"case_prepare", 1, 1, "verify"}
+	container := filepath.Join(origin, ".aib-worktrees")
+	target := filepath.Join(container, "nested", "parent")
+	launch := scriptLaunch{Runtime: "python", ExecMode: "inline", CaseExecution: &x, CandidateCommit: base, Cwd: target, Code: "import os; assert os.path.isfile('file.txt')"}
+	r, script := scriptNodeFixture(t, root, &launch)
+	p := map[string]any{"caseExecution": x, "workspaceId": "workspace_test", "cwd": origin, "baseCommit": base}
+	c := Command{Type: "case_prepare", Payload: p}
+	for _, bad := range []string{container, origin, filepath.Join(root, "outside"), filepath.Join(origin, ".aib-worktrees-other", "parent"), "relative"} {
+		p["worktreeDir"] = bad
+		if _, err := r.caseGit(c); err == nil {
+			t.Fatalf("accepted %s", bad)
+		}
+	}
+	if err := os.MkdirAll(container, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(container, "link")
+	if os.Symlink(root, link) == nil {
+		p["worktreeDir"] = filepath.Join(link, "escape")
+		if _, err := r.caseGit(c); err == nil {
+			t.Fatal("accepted symlink escape")
+		}
+	}
+	p["worktreeDir"] = target
+	if _, err := r.caseGit(c); err != nil {
+		t.Fatal(err)
+	}
+	p["worktreePath"], p["branch"], p["candidateCommit"], p["baseCommit"] = filepath.ToSlash(target), "aib/case-"+x.CaseID, "", ""
+	if _, err := r.caseGit(c); err == nil {
+		t.Fatal("accepted two worktree paths")
+	}
+	delete(p, "worktreeDir")
+	if g, err := r.caseGit(c); err != nil || g.Head != base {
+		t.Fatal(g, err)
+	}
+	p["branch"] = "main"
+	if _, err := r.caseGit(c); err == nil {
+		t.Fatal("accepted incorrect branch")
+	}
+	if _, _, _, err := scriptInterpreter("python"); err != nil {
+		t.Skip("Python unavailable")
+	}
+	script.Payload["caseExecution"] = x
+	if err := r.dispatch(script); err != nil {
+		t.Fatal(err)
+	}
+	events := waitScriptNode(t, r, scriptTerminalEvent)
+	if last := events[len(events)-1]; last.Status != "succeeded" || last.CommitSHA != base {
+		t.Fatal(events)
 	}
 }

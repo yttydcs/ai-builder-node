@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -15,11 +16,16 @@ import (
 func runAIBCase(ctx context.Context, action string, args []string, in io.Reader, out io.Writer) error {
 	f := flag.NewFlagSet("aib case "+action, flag.ContinueOnError)
 	f.SetOutput(out)
-	format := f.String("format", "compact", "compact or json output")
-	var id, project, status, summary, commit, findings, title, objective, protocol, workspace, file string
+	defaultFormat, formats := "compact", "compact or json output"
+	if action == "protocols" {
+		defaultFormat, formats = "text", "text or json output"
+	}
+	format := f.String("format", defaultFormat, formats)
+	var id, project, status, summary, commit, findings, file string
 	var personal bool
 	var after int64
 	switch action {
+	case "protocols":
 	case "list":
 		f.StringVar(&project, "project", "", "project ID")
 		f.BoolVar(&personal, "personal", false, "personal scope")
@@ -43,10 +49,11 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 		f.StringVar(&commit, "commit", "", "candidate commit")
 		f.StringVar(&findings, "findings-file", "", "JSON findings array")
 	case "handoff":
-		f.StringVar(&title, "title", "", "case title")
-		f.StringVar(&objective, "objective", "", "acceptance objective")
-		f.StringVar(&protocol, "protocol", "", "published protocol ID")
-		f.StringVar(&workspace, "workspace", "", "workspace ID")
+		f.StringVar(&file, "file", "", "handoff plan JSON or -")
+		f.String("title", "", "case title")
+		f.String("objective", "", "acceptance objective")
+		f.String("protocol", "", "published protocol ID")
+		f.String("workspace", "", "workspace ID")
 	default:
 		return errors.New("unknown case subcommand; run aib --help")
 	}
@@ -56,12 +63,14 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 		}
 		return err
 	}
-	if f.NArg() != 0 || *format != "compact" && *format != "json" {
+	if f.NArg() != 0 || *format != defaultFormat && *format != "json" {
 		return errors.New("unexpected arguments or output format; use --help")
 	}
 	path, method := "", "GET"
 	var body map[string]any
 	switch action {
+	case "protocols":
+		path = "/protocols"
 	case "list":
 		if personal && project != "" || project != "" && !safeID.MatchString(project) {
 			return errors.New("use --project ID or --personal")
@@ -144,12 +153,29 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 		method, body = "POST", data
 		body["projectId"] = project
 	case "handoff":
-		if strings.TrimSpace(title) == "" || strings.TrimSpace(objective) == "" || strings.TrimSpace(protocol) == "" || workspace != "" && !safeID.MatchString(workspace) {
-			return errors.New("provide --title, --objective, --protocol and optionally --workspace ID")
+		method, path, body = "POST", "/handoff", map[string]any{}
+		if file != "" {
+			data, err := requestObject(file, in)
+			if err != nil {
+				return err
+			}
+			body = data
 		}
-		method, path, body = "POST", "/handoff", map[string]any{"title": title, "objective": objective, "protocolId": protocol}
-		if workspace != "" {
-			body["workspaceId"] = workspace
+		f.Visit(func(opt *flag.Flag) {
+			switch opt.Name {
+			case "title", "objective":
+				body[opt.Name] = opt.Value.String()
+			case "protocol", "workspace":
+				body[opt.Name+"Id"] = opt.Value.String()
+			}
+		})
+		for _, key := range []string{"title", "objective", "protocolId"} {
+			if strings.TrimSpace(stringValue(body, key)) == "" {
+				return fmt.Errorf("handoff requires a non-empty %s in --file or via flags", key)
+			}
+		}
+		if _, ok := body["workspaceId"]; ok && !safeID.MatchString(stringValue(body, "workspaceId")) {
+			return errors.New("invalid workspaceId")
 		}
 	}
 	credentials, err := loadAIBCredentials()
@@ -166,8 +192,8 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 	}
 	if strings.HasPrefix(credentials.Token, "asess_") {
 		base = "/runtime" + base
-	} else if action == "report" {
-		return errors.New("report requires a session token")
+	} else if action == "report" || action == "protocols" {
+		return fmt.Errorf("%s requires a session token", action)
 	} else if action == "handoff" {
 		if id := os.Getenv("AIB_SESSION_ID"); id != "" {
 			body["sessionId"] = id
@@ -178,9 +204,49 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 	if action == "show" {
 		limit = 8 << 20
 	}
-	raw, _, err := client.requestWithLimit(ctx, method, base+path, body, limit)
+	raw, response, err := client.requestWithLimit(ctx, method, base+path, body, limit)
 	if err != nil {
 		return err
 	}
+	if action == "protocols" && *format == "text" {
+		return printCaseProtocols(out, raw)
+	}
+	if action == "handoff" && response.StatusCode == http.StatusAccepted {
+		var proposal map[string]any
+		if json.Unmarshal(raw, &proposal) != nil || proposal["mode"] != "proposal_pending" {
+			return errors.New("unexpected handoff response: expected proposal_pending")
+		}
+		proposal["confirmationMessage"] = "Proposal card sent to the user in chat. Waiting for the user to click Confirm."
+		raw, err = json.Marshal(proposal)
+		if err != nil {
+			return err
+		}
+	}
 	return printAIB(out, raw, *format)
+}
+
+func printCaseProtocols(out io.Writer, raw json.RawMessage) error {
+	var result struct {
+		Protocols []struct {
+			ID, Entry                                string
+			Autonomy, Nodes                          json.RawMessage
+			RequiresCode, SupportsPreplannedChildren bool
+		}
+	}
+	if json.Unmarshal(raw, &result) != nil || result.Protocols == nil {
+		return errors.New("expected a list of case protocols")
+	}
+	if len(result.Protocols) == 0 {
+		_, err := fmt.Fprintln(out, "No case protocols available.")
+		return err
+	}
+	for _, p := range result.Protocols {
+		if p.ID == "" {
+			return errors.New("case protocol missing ID")
+		}
+		if _, err := fmt.Fprintf(out, "%s  autonomy=%s  requiresCode=%t  supportsPreplannedChildren=%t  entry=%s  nodes=%s\n", p.ID, p.Autonomy, p.RequiresCode, p.SupportsPreplannedChildren, p.Entry, p.Nodes); err != nil {
+			return err
+		}
+	}
+	return nil
 }

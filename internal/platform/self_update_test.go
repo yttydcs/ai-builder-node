@@ -442,7 +442,7 @@ func TestSubprocessEnvIsolationAndStatePermissions(t *testing.T) {
 
 	// 4. scriptProcessEnv keeps only allowlisted OS vars + scoped run AIB_SESSION_TOKEN, never host secrets or nodeToken.
 	r := &Runtime{aibPath: filepath.Join(t.TempDir(), "aib")}
-	scriptEnv := r.scriptProcessEnv(scriptLaunch{
+	scriptEnv, envErr := r.scriptProcessEnv(scriptLaunch{
 		RunID:           "srun_123",
 		ProjectID:       "proj_1",
 		SessionToken:    "asrun_srun_123.scoped",
@@ -452,7 +452,10 @@ func TestSubprocessEnvIsolationAndStatePermissions(t *testing.T) {
 			"AIB_FAKE":            "blocked",
 			"USER_PARAM":          "ok",
 		},
-	}, "")
+	}, "", t.TempDir())
+	if envErr != nil {
+		t.Fatal(envErr)
+	}
 	for _, forbidden := range []string{"AI_BUILDER_ENROLLMENT_TOKEN", "AI_BUILDER_NODE_STATE", "AI_BUILDER_OVERRIDE", "AIB_FAKE", "AIB_RUNTIME_RELAY_KEY", "UNRELATED_HOST_SECRET"} {
 		if hasKey(scriptEnv, forbidden) {
 			t.Fatalf("scriptProcessEnv leaked %s", forbidden)

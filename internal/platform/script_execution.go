@@ -416,7 +416,10 @@ func (r *Runtime) executeScript(ctx context.Context, c Command, id string, p *sc
 		return fail(err)
 	}
 	cmd.Dir = cwd
-	cmd.Env = r.scriptProcessEnv(launch, eventPath)
+	cmd.Env, err = r.scriptProcessEnv(launch, eventPath, private)
+	if err != nil {
+		return fail(err)
+	}
 	if len(input) > 0 {
 		cmd.Stdin = bytes.NewReader(input)
 	}
@@ -568,7 +571,7 @@ func scriptInterpreter(kind string) (string, []string, string, error) {
 	return "", nil, "", fmt.Errorf("The %s runtime is unavailable on this Node.", kind)
 }
 
-func (r *Runtime) scriptProcessEnv(in scriptLaunch, eventPath string) []string {
+func (r *Runtime) scriptProcessEnv(in scriptLaunch, eventPath, private string) ([]string, error) {
 	env := map[string]string{}
 	for _, entry := range os.Environ() {
 		key, value, ok := strings.Cut(entry, "=")
@@ -589,6 +592,18 @@ func (r *Runtime) scriptProcessEnv(in scriptLaunch, eventPath string) []string {
 			env[key] = value
 		}
 	}
+	if runtime.GOOS == "windows" {
+		for _, key := range []string{"LOCALAPPDATA", "APPDATA", "GOCACHE", "GOPATH", "GOMODCACHE"} {
+			if env[key] != "" {
+				continue
+			}
+			dir := filepath.Join(private, "cache", key)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				return nil, fmt.Errorf("initialize script %s: %w", key, err)
+			}
+			env[key] = dir
+		}
+	}
 	env["AIB_RUN_ID"], env["AIB_SCRIPT_RUN_ID"] = in.RunID, in.RunID
 	env["AIB_EVENT_HOP"], env["AIB_PROJECT_ID"] = strconv.Itoa(in.HopCount), in.ProjectID
 	env["AIB_SESSION_TOKEN"], env["AIB_RUNTIME_ENDPOINT"], env["AIB_CLI_PATH"] = in.SessionToken, in.RuntimeEndpoint, r.aibPath
@@ -602,5 +617,5 @@ func (r *Runtime) scriptProcessEnv(in scriptLaunch, eventPath string) []string {
 	for key, value := range env {
 		result = append(result, key+"="+value)
 	}
-	return result
+	return result, nil
 }
