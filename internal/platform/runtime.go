@@ -401,7 +401,7 @@ func wait(ctx context.Context, d time.Duration) bool {
 func (r *Runtime) dispatch(c Command) error {
 	id, _ := r.store.Credentials()
 	validSession := safeID.MatchString(c.SessionID)
-	if c.Type == "worktree_cleanup" || c.Type == "self_update" || c.Type == "script_start" || c.Type == "script_cancel" || c.Type == "repo_sync" || c.Type == "git_diff" || caseGitCommand(c) || c.Type == "workspace_probe" || c.Type == "workspace_files" || c.Type == "inspect" || c.Type == "inspect_cancel" || c.Type == "harness_sync" || c.Type == "machine_settings" || c.Type == "account_sync" || workspaceCommand(c.Type) {
+	if c.Type == "worktree_cleanup" || c.Type == "self_update" || c.Type == "script_start" || c.Type == "script_cancel" || c.Type == "repo_sync" || c.Type == "git_diff" || caseGitCommand(c) || c.Type == "case_merge_back" || c.Type == "workspace_probe" || c.Type == "workspace_files" || c.Type == "inspect" || c.Type == "inspect_cancel" || c.Type == "harness_sync" || c.Type == "machine_settings" || c.Type == "account_sync" || workspaceCommand(c.Type) {
 		validSession = c.SessionID == ""
 	}
 	if c.MachineID != id || !safeID.MatchString(c.ID) || !validSession {
@@ -421,7 +421,7 @@ func (r *Runtime) dispatch(c Command) error {
 	}
 	r.mu.Lock()
 	queueKey := c.SessionID
-	if workspaceCommand(c.Type) {
+	if workspaceCommand(c.Type) || c.Type == "case_merge_back" {
 		queueKey = "#workspaces"
 	} else if c.Type == "repo_sync" {
 		queueKey = "#repo-sync"
@@ -475,6 +475,12 @@ func (r *Runtime) sessionWorker(key string, queue chan Command) {
 			}
 			if workspaceCommand(c.Type) {
 				if err := r.store.Complete(c, r.runWorkspace(c)); err != nil {
+					r.fail(err)
+				}
+				continue
+			}
+			if c.Type == "case_merge_back" {
+				if err := r.store.Complete(c, r.runCaseMergeBack(c)); err != nil {
 					r.fail(err)
 				}
 				continue

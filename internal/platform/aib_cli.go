@@ -48,6 +48,7 @@ Usage:
   aib case protocols [--format json|text]
   aib case handoff --title TEXT --objective TEXT --protocol ID [--workspace ID]
   aib case handoff --file plan.json [--title TEXT] [--objective TEXT] [--protocol ID] [--workspace ID]
+  aib case merge-back CASE_ID [--strategy ff|merge] [--format text|json]
   aib automation discover [--project ID | --personal | --system] [--kind KIND] [--cursor CURSOR] [--limit N]
   aib automation validate|dry-run|apply --file JSON_OR_STDIN
   aib automation rollback --target-version N --expected-version M [--project ID | --personal | --system]
@@ -110,10 +111,44 @@ type aibCredentials struct {
 type aibHTTPError struct {
 	status        int
 	code, message string
+	conflictFiles []string
 }
 
 func (e *aibHTTPError) Error() string {
-	return fmt.Sprintf("AI Builder HTTP %d %s: %s", e.status, e.code, e.message)
+	base := fmt.Sprintf("AI Builder HTTP %d %s: %s", e.status, e.code, e.message)
+	if len(e.conflictFiles) > 0 {
+		return fmt.Sprintf("%s\nconflictFiles: %s", base, strings.Join(e.conflictFiles, ", "))
+	}
+	return base
+}
+
+func extractAIBConflictFiles(errorObj, topDetails map[string]any) []string {
+	var sources []map[string]any
+	if errorObj != nil {
+		sources = append(sources, errorObj)
+		if nested, ok := errorObj["details"].(map[string]any); ok {
+			sources = append(sources, nested)
+		}
+	}
+	if topDetails != nil {
+		sources = append(sources, topDetails)
+	}
+	for _, src := range sources {
+		rawList, ok := src["conflictFiles"].([]any)
+		if !ok || len(rawList) == 0 {
+			continue
+		}
+		files := make([]string, 0, len(rawList))
+		for _, item := range rawList {
+			if name, ok := item.(string); ok && name != "" {
+				files = append(files, aibTerminalText(name))
+			}
+		}
+		if len(files) > 0 {
+			return files
+		}
+	}
+	return nil
 }
 
 type aibClient struct {
@@ -234,22 +269,25 @@ func (c *aibClient) openBody(ctx context.Context, method, path, contentType stri
 			return nil, err
 		}
 		var failure struct {
-			Error struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
+			Error   map[string]any `json:"error"`
+			Details map[string]any `json:"details"`
 		}
 		_ = json.Unmarshal(raw, &failure)
-		message := failure.Error.Message
+		code := stringValue(failure.Error, "code")
+		message := stringValue(failure.Error, "message")
+		conflictFiles := extractAIBConflictFiles(failure.Error, failure.Details)
 		for _, secret := range []string{c.credentials.Token, c.credentials.Cookie, c.credentials.CSRF} {
 			if secret != "" {
 				message = strings.ReplaceAll(message, secret, "[redacted]")
+				for i, name := range conflictFiles {
+					conflictFiles[i] = strings.ReplaceAll(name, secret, "[redacted]")
+				}
 			}
 		}
 		if len(message) > 2048 {
 			message = message[:2048]
 		}
-		return nil, &aibHTTPError{response.StatusCode, failure.Error.Code, message}
+		return nil, &aibHTTPError{status: response.StatusCode, code: code, message: message, conflictFiles: conflictFiles}
 	}
 	return response, nil
 }

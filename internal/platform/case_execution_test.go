@@ -269,3 +269,187 @@ func TestCasePreparePathsAndScript(t *testing.T) {
 		t.Fatal(events)
 	}
 }
+
+func TestCaseMergeBack(t *testing.T) {
+	m3Home(t)
+	root, err := canonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := filepath.Join(root, "repo")
+	m3Repo(t, origin)
+	git := func(dir string, args ...string) string { return strings.TrimSpace(m1Git(t, dir, args...)) }
+	commitFile := func(dir, name, content, msg string) string {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		m3Write(t, path, content)
+		git(dir, "add", name)
+		head := git(dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit-tree", git(dir, "write-tree"), "-p", "HEAD", "-m", msg)
+		git(dir, "reset", "--soft", head)
+		return head
+	}
+	parseSuccess := func(t *testing.T, res map[string]any) caseMergeBackResult {
+		t.Helper()
+		if ok, _ := res["ok"].(bool); !ok {
+			t.Fatalf("expected ok=true, got %#v", res)
+		}
+		raw, ok := res["workspaceResult"].(json.RawMessage)
+		if !ok {
+			t.Fatalf("expected json.RawMessage workspaceResult, got %#v", res["workspaceResult"])
+		}
+		var out caseMergeBackResult
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	r := &Runtime{ctx: context.Background(), cfg: Config{Roots: []string{root}}}
+	base := git(origin, "rev-parse", "HEAD")
+
+	// Prepare case branch and create fast-forward candidate commit.
+	caseID := "case_mb1"
+	branch := "aib/case-" + caseID
+	git(origin, "branch", branch, base)
+	wt := filepath.Join(origin, ".aib-worktrees", caseID)
+	if err := os.MkdirAll(filepath.Dir(wt), 0700); err != nil {
+		t.Fatal(err)
+	}
+	git(origin, "worktree", "add", wt, branch)
+	ffCommit := commitFile(wt, "ff.txt", "hello ff\n", "ff change")
+	// Add .aib-worktrees to git exclude so origin stays clean.
+	if err := r.excludeGitPath(context.Background(), origin, ".aib-worktrees/"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Validation errors.
+	subdir := filepath.Join(origin, "sub")
+	if err := os.MkdirAll(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []Command{
+		{Type: "case_merge_back", SessionID: "sess_1", Payload: map[string]any{"caseId": caseID, "workspaceId": "ws_1", "cwd": origin, "branch": branch, "candidateCommit": ffCommit}},
+		{Type: "case_merge_back", Payload: map[string]any{"caseId": "bad_id", "workspaceId": "ws_1", "cwd": origin, "branch": "aib/case-bad_id", "candidateCommit": ffCommit}},
+		{Type: "case_merge_back", Payload: map[string]any{"caseId": caseID, "workspaceId": "ws_1", "cwd": origin, "branch": "main", "candidateCommit": ffCommit}},
+		{Type: "case_merge_back", Payload: map[string]any{"caseId": caseID, "workspaceId": "ws_1", "cwd": origin, "branch": branch, "candidateCommit": "notasha"}},
+		{Type: "case_merge_back", Payload: map[string]any{"caseId": caseID, "workspaceId": "ws_1", "cwd": origin, "branch": branch, "candidateCommit": ffCommit, "strategy": "rebase"}},
+		{Type: "case_merge_back", Payload: map[string]any{"caseId": caseID, "workspaceId": "ws_1", "cwd": origin, "branch": branch, "candidateCommit": ffCommit, "extra": 1}},
+		{Type: "case_merge_back", Payload: map[string]any{"caseId": caseID, "workspaceId": "ws_1", "cwd": subdir, "branch": branch, "candidateCommit": ffCommit}},
+	} {
+		if res := r.runCaseMergeBack(bad); res["ok"] != false {
+			t.Fatalf("expected validation failure for %#v, got %#v", bad, res)
+		}
+	}
+	if err := os.Remove(subdir); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fast-forward merge.
+	cmd := Command{
+		Type: "case_merge_back",
+		Payload: map[string]any{
+			"caseId":          caseID,
+			"workspaceId":     "ws_test1",
+			"cwd":             origin,
+			"branch":          branch,
+			"candidateCommit": ffCommit,
+		},
+	}
+	got := parseSuccess(t, r.runCaseMergeBack(cmd))
+	if !got.Merged || got.AlreadyMerged || got.Strategy != "ff" || got.HeadCommit != ffCommit || got.BeforeHead != base || got.CandidateCommit != ffCommit || got.TargetBranch != "main" || got.Branch != branch || got.CaseID != caseID || got.WorkspaceID != "ws_test1" {
+		t.Fatalf("unexpected ff merge result: %+v", got)
+	}
+	if git(origin, "rev-parse", "HEAD") != ffCommit {
+		t.Fatal("origin HEAD did not advance to ffCommit")
+	}
+
+	// 2. Idempotency (alreadyMerged).
+	again := parseSuccess(t, r.runCaseMergeBack(cmd))
+	if !again.Merged || !again.AlreadyMerged || again.Strategy != "already_merged" || again.BeforeHead != ffCommit || again.HeadCommit != ffCommit {
+		t.Fatalf("unexpected idempotent result: %+v", again)
+	}
+
+	// 3. 3-way merge when origin has diverged cleanly.
+	originHead := commitFile(origin, "origin_only.txt", "origin\n", "origin change")
+	caseCommit2 := commitFile(wt, "case_only.txt", "case\n", "case change")
+	cmd.Payload["candidateCommit"] = caseCommit2
+	threeWay := parseSuccess(t, r.runCaseMergeBack(cmd))
+	if !threeWay.Merged || threeWay.AlreadyMerged || threeWay.Strategy != "merge" || threeWay.BeforeHead != originHead || threeWay.HeadCommit == caseCommit2 || threeWay.HeadCommit == originHead {
+		t.Fatalf("unexpected 3-way merge result: %+v", threeWay)
+	}
+	if status := git(origin, "status", "--porcelain=v1"); status != "" {
+		t.Fatalf("origin dirty after 3-way merge: %s", status)
+	}
+
+	// 4. Explicit --no-ff (strategy == "merge") even when fast-forwardable.
+	git(wt, "merge", "--ff-only", threeWay.HeadCommit)
+	noFFCommit := commitFile(wt, "noff.txt", "noff\n", "noff change")
+	cmd.Payload["candidateCommit"] = noFFCommit
+	cmd.Payload["strategy"] = "merge"
+	noFF := parseSuccess(t, r.runCaseMergeBack(cmd))
+	if !noFF.Merged || noFF.AlreadyMerged || noFF.Strategy != "merge" || noFF.HeadCommit == noFFCommit {
+		t.Fatalf("unexpected no-ff merge result: %+v", noFF)
+	}
+	delete(cmd.Payload, "strategy")
+
+	// 5. ORIGIN_DIRTY check.
+	m3Write(t, filepath.Join(origin, "untracked.tmp"), "dirty\n")
+	dirtyRes := r.runCaseMergeBack(cmd)
+	if dirtyRes["ok"] != false {
+		t.Fatalf("expected ORIGIN_DIRTY failure, got %#v", dirtyRes)
+	}
+	dirtyWS, ok := dirtyRes["workspaceResult"].(map[string]any)
+	if !ok || dirtyWS["code"] != "ORIGIN_DIRTY" {
+		t.Fatalf("expected ORIGIN_DIRTY code, got %#v", dirtyRes)
+	}
+	if err := os.Remove(filepath.Join(origin, "untracked.tmp")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. MERGE_CONFLICT with multiple files, sorted conflictFiles, and clean abort.
+	git(wt, "merge", "--ff-only", noFF.HeadCommit)
+	m3Write(t, filepath.Join(origin, "b.txt"), "origin b\n")
+	m3Write(t, filepath.Join(origin, "a.txt"), "origin a\n")
+	git(origin, "add", "a.txt", "b.txt")
+	conflictOriginHead := git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit-tree", git(origin, "write-tree"), "-p", "HEAD", "-m", "origin conflict")
+	git(origin, "reset", "--soft", conflictOriginHead)
+
+	m3Write(t, filepath.Join(wt, "b.txt"), "case b\n")
+	m3Write(t, filepath.Join(wt, "a.txt"), "case a\n")
+	git(wt, "add", "a.txt", "b.txt")
+	conflictCaseHead := git(wt, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit-tree", git(wt, "write-tree"), "-p", "HEAD", "-m", "case conflict")
+	git(wt, "reset", "--soft", conflictCaseHead)
+
+	cmd.Payload["candidateCommit"] = conflictCaseHead
+	conflictRes := r.runCaseMergeBack(cmd)
+	if conflictRes["ok"] != false {
+		t.Fatalf("expected MERGE_CONFLICT failure, got %#v", conflictRes)
+	}
+	conflictWS, ok := conflictRes["workspaceResult"].(map[string]any)
+	if !ok || conflictWS["code"] != "MERGE_CONFLICT" {
+		t.Fatalf("expected MERGE_CONFLICT code, got %#v", conflictRes)
+	}
+	details, ok := conflictWS["details"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected conflict details, got %#v", conflictWS)
+	}
+	files, ok := details["conflictFiles"].([]string)
+	if !ok || strings.Join(files, ",") != "a.txt,b.txt" {
+		t.Fatalf("expected sorted conflictFiles [a.txt b.txt], got %#v", details["conflictFiles"])
+	}
+	if details["branch"] != branch || details["targetBranch"] != "main" || details["beforeHead"] != conflictOriginHead || details["candidateCommit"] != conflictCaseHead {
+		t.Fatalf("unexpected conflict details: %#v", details)
+	}
+	// Verify repo was aborted cleanly with no MERGE_HEAD and no dirty status.
+	if status := git(origin, "status", "--porcelain=v1", "--untracked-files=all"); status != "" {
+		t.Fatalf("origin not clean after conflict abort: %s", status)
+	}
+	if _, err := runGit(context.Background(), origin, nil, nil, "rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
+		t.Fatal("MERGE_HEAD still present after conflict abort")
+	}
+	if git(origin, "rev-parse", "HEAD") != conflictOriginHead {
+		t.Fatal("origin HEAD changed despite conflict abort")
+	}
+}

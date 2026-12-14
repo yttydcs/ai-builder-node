@@ -253,3 +253,85 @@ func TestCaseProtocolsAndTreeHandoff(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestAIBCaseMergeBack(t *testing.T) {
+	token := "asess_" + strings.Repeat("m", 32)
+	t.Setenv("AIB_SESSION_TOKEN", token)
+	t.Setenv("AIB_RUNTIME_RELAY_KEY", "")
+
+	var gotMethod, gotPath string
+	var gotBody map[string]any
+	var respStatus int
+	var respBody string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.RequestURI()
+		gotBody = nil
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil && err != io.EOF {
+			t.Error(err)
+		}
+		if r.Header.Get("Idempotency-Key") == "" {
+			t.Error("missing Idempotency-Key")
+		}
+		w.WriteHeader(respStatus)
+		_, _ = io.WriteString(w, respBody)
+	}))
+	defer server.Close()
+	t.Setenv("AIB_RUNTIME_ENDPOINT", server.URL)
+
+	// 1. Default text output on 200.
+	respStatus = http.StatusOK
+	respBody = `{"merged":true,"alreadyMerged":false,"workspaceId":"ws_1","caseId":"case_mb","branch":"aib/case-case_mb","targetBranch":"main","beforeHead":"` + strings.Repeat("1", 40) + `","headCommit":"` + strings.Repeat("2", 40) + `","candidateCommit":"` + strings.Repeat("2", 40) + `","strategy":"ff"}`
+	var out bytes.Buffer
+	if err := RunAIB(context.Background(), []string{"case", "merge-back", "case_mb"}, strings.NewReader(""), &out); err != nil {
+		t.Fatal(err)
+	}
+	if gotMethod != "POST" || gotPath != "/api/v1/runtime/cases/case_mb/merge-back" || len(gotBody) != 0 {
+		t.Fatalf("unexpected request: %s %s %#v", gotMethod, gotPath, gotBody)
+	}
+	for _, want := range []string{"merged=true", "alreadyMerged=false", "targetBranch=main", "headCommit=" + strings.Repeat("2", 40), "strategy=ff"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("text output %q missing %q", out.String(), want)
+		}
+	}
+
+	// 2. --strategy merge --format json.
+	out.Reset()
+	if err := RunAIB(context.Background(), []string{"case", "merge-back", "case_mb", "--strategy", "merge", "--format", "json"}, strings.NewReader(""), &out); err != nil {
+		t.Fatal(err)
+	}
+	if gotBody["strategy"] != "merge" {
+		t.Fatalf("expected strategy=merge, got %#v", gotBody)
+	}
+	if !json.Valid(out.Bytes()) || !strings.Contains(out.String(), `"targetBranch": "main"`) {
+		t.Fatalf("expected formatted JSON, got %q", out.String())
+	}
+
+	// 3. MERGE_CONFLICT error with conflictFiles in error.details.
+	respStatus = http.StatusConflict
+	respBody = `{"error":{"code":"MERGE_CONFLICT","message":"合回目标工作区时发生代码冲突","details":{"conflictFiles":["a.go","b.go"]}}}`
+	err := RunAIB(context.Background(), []string{"case", "merge-back", "case_mb"}, strings.NewReader(""), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "MERGE_CONFLICT") || !strings.Contains(err.Error(), "a.go, b.go") {
+		t.Fatalf("expected MERGE_CONFLICT error with conflictFiles, got %v", err)
+	}
+
+	// 4. MERGE_CONFLICT error with direct error.conflictFiles.
+	respBody = `{"error":{"code":"MERGE_CONFLICT","message":"conflict","conflictFiles":["x.go","y.go"]}}`
+	err = RunAIB(context.Background(), []string{"case", "merge-back", "case_mb"}, strings.NewReader(""), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "x.go, y.go") {
+		t.Fatalf("expected direct conflictFiles in error, got %v", err)
+	}
+
+	// 5. Invalid flags / caseId.
+	for _, badArgs := range [][]string{
+		{"case", "merge-back"},
+		{"case", "merge-back", "not_a_case"},
+		{"case", "merge-back", "case_mb", "--strategy", "squash"},
+		{"case", "merge-back", "case_mb", "--format", "compact"},
+	} {
+		if err := RunAIB(context.Background(), badArgs, strings.NewReader(""), io.Discard); err == nil {
+			t.Fatalf("expected error for %v", badArgs)
+		}
+	}
+}

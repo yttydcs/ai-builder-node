@@ -78,3 +78,5 @@ Honor live project roles, directory boundaries and device confirmation requireme
 4. 未开启自动批准时，返回 `proposal_pending` 表示正在等待确认。简短提醒用户点击聊天卡片中的“确认”。
 
 用 `aib case list`、`aib case show CASE_ID`、`aib case events CASE_ID --after-seq N` 查看事项。执行会话用 `aib case report --summary TEXT [--commit SHA] [--findings-file JSON]` 提交声明。平台独立验证证据。授权后可用 `aib case child PARENT --file JSON` 或 `aib case delegate --project ID --file JSON`。配置会话可用 `aib automation discover` 及 `validate`、`dry-run`、`apply`，后三项用 `--file JSON` 提供完整请求。
+
+收到带 `aib/case-<id>` 的事项完成回调消息后，调用 `aib case merge-back <caseId>` 将已验收的代码合回目标工作区。若返回 `ORIGIN_DIRTY`，切勿覆盖用户未提交的改动，直接告知用户清理或暂存后再合回；若返回 `MERGE_CONFLICT`，结合上下文与 `aib/case-<id>` 分支解决冲突、验证通过后再向用户汇报。

@@ -290,3 +290,208 @@ func (r *Runtime) prepareCase(ctx context.Context, origin string, payload map[st
 	out.Clean = true
 	return out, nil
 }
+
+type caseMergeBackResult struct {
+	Merged          bool   `json:"merged"`
+	AlreadyMerged   bool   `json:"alreadyMerged"`
+	WorkspaceID     string `json:"workspaceId"`
+	CaseID          string `json:"caseId"`
+	Branch          string `json:"branch"`
+	TargetBranch    string `json:"targetBranch"`
+	BeforeHead      string `json:"beforeHead"`
+	HeadCommit      string `json:"headCommit"`
+	CandidateCommit string `json:"candidateCommit"`
+	Strategy        string `json:"strategy"`
+}
+
+func (r *Runtime) runCaseMergeBack(c Command) map[string]any {
+	baseCtx := r.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 90*time.Second)
+	defer cancel()
+	r.gitMu.Lock()
+	defer r.gitMu.Unlock()
+	data, err := r.caseMergeBack(ctx, c)
+	if err == nil {
+		encoded, encodeErr := json.Marshal(data)
+		if encodeErr != nil {
+			err = encodeErr
+		} else {
+			return map[string]any{"ok": true, "workspaceResult": json.RawMessage(encoded)}
+		}
+	}
+	result := map[string]any{"ok": false, "error": shortText(err.Error(), 2048)}
+	var failure *workspaceFailure
+	if errors.As(err, &failure) {
+		result["workspaceResult"] = map[string]any{"code": failure.Code, "details": failure.Details}
+	}
+	return result
+}
+
+func (r *Runtime) caseMergeBack(ctx context.Context, c Command) (caseMergeBackResult, error) {
+	var out caseMergeBackResult
+	if c.Type != "case_merge_back" || c.SessionID != "" {
+		return out, errors.New("invalid case_merge_back command")
+	}
+	if err := payloadKeys(c.Payload, "caseId", "workspaceId", "cwd", "branch", "candidateCommit", "strategy"); err != nil {
+		return out, err
+	}
+	caseID := stringValue(c.Payload, "caseId")
+	if !safeID.MatchString(caseID) || !strings.HasPrefix(caseID, "case_") {
+		return out, errors.New("invalid caseId")
+	}
+	workspaceID := stringValue(c.Payload, "workspaceId")
+	if !safeID.MatchString(workspaceID) {
+		return out, errors.New("invalid workspaceId")
+	}
+	branch := stringValue(c.Payload, "branch")
+	if branch != "aib/case-"+caseID {
+		return out, errors.New("unexpected Case branch")
+	}
+	candidate := stringValue(c.Payload, "candidateCommit")
+	if !caseCommit(candidate) {
+		return out, errors.New("candidateCommit must be a full commit SHA")
+	}
+	strategy := ""
+	if raw, exists := c.Payload["strategy"]; exists {
+		s, ok := raw.(string)
+		if !ok {
+			return out, errors.New("strategy must be a string")
+		}
+		if s != "" && s != "ff" && s != "merge" {
+			return out, errors.New("invalid merge strategy")
+		}
+		strategy = s
+	}
+	dir, err := AllowedDirectory(r.cfg.Roots, stringValue(c.Payload, "cwd"))
+	if err != nil {
+		return out, err
+	}
+	root, err := runGit(ctx, dir, nil, nil, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return out, err
+	}
+	resolvedRoot, err := canonicalDirectory(strings.TrimSpace(root))
+	if err != nil {
+		return out, err
+	}
+	if !sameDirectory(resolvedRoot, dir) {
+		return out, errors.New("expected repository root")
+	}
+	status, err := runGit(ctx, dir, nil, nil, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
+	if err != nil {
+		return out, err
+	}
+	inProgress, err := workspaceGitInProgress(ctx, dir)
+	if err != nil {
+		return out, err
+	}
+	if status != "" || inProgress {
+		return out, &workspaceFailure{
+			Code:    "ORIGIN_DIRTY",
+			Message: "目标工作区存在未提交改动，请先清理或暂存后再合回",
+		}
+	}
+	kind, err := runGit(ctx, dir, nil, nil, "cat-file", "-t", candidate)
+	if err != nil {
+		return out, err
+	}
+	if strings.TrimSpace(kind) != "commit" {
+		return out, errors.New("candidateCommit must identify a commit")
+	}
+	beforeHeadRaw, err := runGit(ctx, dir, nil, nil, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return out, err
+	}
+	beforeHead := strings.TrimSpace(beforeHeadRaw)
+	targetBranch := "HEAD"
+	if sym, symErr := runGit(ctx, dir, nil, nil, "symbolic-ref", "--short", "HEAD"); symErr == nil && strings.TrimSpace(sym) != "" {
+		targetBranch = strings.TrimSpace(sym)
+	}
+	if _, ancestorErr := runGit(ctx, dir, nil, nil, "merge-base", "--is-ancestor", candidate, beforeHead); ancestorErr == nil {
+		return caseMergeBackResult{
+			Merged:          true,
+			AlreadyMerged:   true,
+			WorkspaceID:     workspaceID,
+			CaseID:          caseID,
+			Branch:          branch,
+			TargetBranch:    targetBranch,
+			BeforeHead:      beforeHead,
+			HeadCommit:      beforeHead,
+			CandidateCommit: candidate,
+			Strategy:        "already_merged",
+		}, nil
+	} else {
+		var exit interface{ ExitCode() int }
+		if !errors.As(ancestorErr, &exit) || exit.ExitCode() != 1 {
+			return out, ancestorErr
+		}
+	}
+	mergeArgs := []string{"-c", "user.name=AI Builder", "-c", "user.email=integration@localhost", "merge", "--no-edit", "--no-gpg-sign", "--no-autostash"}
+	if strategy == "merge" {
+		mergeArgs = append(mergeArgs, "--no-ff")
+	}
+	mergeArgs = append(mergeArgs, candidate)
+	if _, mergeErr := runGit(ctx, dir, nil, nil, mergeArgs...); mergeErr != nil {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		defer cleanupCancel()
+		if _, pending := runGit(cleanupCtx, dir, nil, nil, "rev-parse", "-q", "--verify", "MERGE_HEAD"); pending == nil {
+			names, listErr := runGit(cleanupCtx, dir, nil, nil, "diff", "--name-only", "--diff-filter=U", "-z", "--")
+			_, abortErr := runGit(cleanupCtx, dir, nil, nil, "merge", "--abort")
+			if abortErr != nil || listErr != nil || !utf8.ValidString(names) {
+				var utf8Err error
+				if !utf8.ValidString(names) {
+					utf8Err = errors.New("invalid UTF-8 Git path")
+				}
+				return out, errors.Join(mergeErr, listErr, abortErr, utf8Err)
+			}
+			conflictFiles := []string{}
+			if names != "" {
+				conflictFiles = strings.Split(strings.TrimSuffix(names, "\x00"), "\x00")
+				slices.Sort(conflictFiles)
+			}
+			return out, &workspaceFailure{
+				Code:    "MERGE_CONFLICT",
+				Message: "合回目标工作区时发生代码冲突，请结合上下文解决冲突后重试",
+				Details: map[string]any{
+					"conflictFiles":   conflictFiles,
+					"branch":          branch,
+					"targetBranch":    targetBranch,
+					"beforeHead":      beforeHead,
+					"candidateCommit": candidate,
+				},
+			}
+		}
+		return out, mergeErr
+	}
+	status, err = runGit(ctx, dir, nil, nil, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
+	if err != nil {
+		return out, err
+	}
+	if status != "" {
+		return out, errors.New("target worktree is dirty after merge")
+	}
+	headCommitRaw, err := runGit(ctx, dir, nil, nil, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return out, err
+	}
+	headCommit := strings.TrimSpace(headCommitRaw)
+	usedStrategy := "merge"
+	if strings.EqualFold(headCommit, candidate) {
+		usedStrategy = "ff"
+	}
+	return caseMergeBackResult{
+		Merged:          true,
+		AlreadyMerged:   false,
+		WorkspaceID:     workspaceID,
+		CaseID:          caseID,
+		Branch:          branch,
+		TargetBranch:    targetBranch,
+		BeforeHead:      beforeHead,
+		HeadCommit:      headCommit,
+		CandidateCommit: candidate,
+		Strategy:        usedStrategy,
+	}, nil
+}

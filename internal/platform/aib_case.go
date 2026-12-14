@@ -17,11 +17,11 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 	f := flag.NewFlagSet("aib case "+action, flag.ContinueOnError)
 	f.SetOutput(out)
 	defaultFormat, formats := "compact", "compact or json output"
-	if action == "protocols" {
+	if action == "protocols" || action == "merge-back" {
 		defaultFormat, formats = "text", "text or json output"
 	}
 	format := f.String("format", defaultFormat, formats)
-	var id, project, status, summary, commit, findings, file string
+	var id, project, status, summary, commit, findings, file, strategy string
 	var personal bool
 	var after int64
 	switch action {
@@ -30,7 +30,7 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 		f.StringVar(&project, "project", "", "project ID")
 		f.BoolVar(&personal, "personal", false, "personal scope")
 		f.StringVar(&status, "status", "", "status")
-	case "show", "events", "child":
+	case "show", "events", "child", "merge-back":
 		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 			id, args = args[0], args[1:]
 		}
@@ -39,6 +39,9 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 		}
 		if action == "child" {
 			f.StringVar(&file, "file", "", "request JSON or -")
+		}
+		if action == "merge-back" {
+			f.StringVar(&strategy, "strategy", "", "merge strategy: ff or merge")
 		}
 	case "delegate":
 		f.StringVar(&project, "project", "", "project ID")
@@ -63,7 +66,12 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 		}
 		return err
 	}
-	if f.NArg() != 0 || *format != defaultFormat && *format != "json" {
+	if action == "merge-back" && id == "" && f.NArg() == 1 {
+		id = f.Arg(0)
+	} else if f.NArg() != 0 {
+		return errors.New("unexpected arguments or output format; use --help")
+	}
+	if *format != defaultFormat && *format != "json" {
 		return errors.New("unexpected arguments or output format; use --help")
 	}
 	path, method := "", "GET"
@@ -88,7 +96,7 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 		if len(q) != 0 {
 			path += "?" + q.Encode()
 		}
-	case "show", "report", "events", "child":
+	case "show", "report", "events", "child", "merge-back":
 		if action == "report" && id == "" {
 			id = "current"
 		}
@@ -97,6 +105,14 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 		}
 		path = "/" + id
 		switch action {
+		case "merge-back":
+			if strategy != "" && strategy != "ff" && strategy != "merge" {
+				return errors.New("--strategy must be ff or merge")
+			}
+			method, path, body = "POST", path+"/merge-back", map[string]any{}
+			if strategy != "" {
+				body["strategy"] = strategy
+			}
 		case "events":
 			if after < 0 || after > 1<<53-1 {
 				return errors.New("invalid --after-seq")
@@ -211,6 +227,9 @@ func runAIBCase(ctx context.Context, action string, args []string, in io.Reader,
 	if action == "protocols" && *format == "text" {
 		return printCaseProtocols(out, raw)
 	}
+	if action == "merge-back" && *format == "text" {
+		return printCaseMergeBack(out, raw)
+	}
 	if action == "handoff" && response.StatusCode == http.StatusAccepted {
 		var proposal map[string]any
 		if json.Unmarshal(raw, &proposal) != nil || proposal["mode"] != "proposal_pending" {
@@ -249,4 +268,33 @@ func printCaseProtocols(out io.Writer, raw json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+func printCaseMergeBack(out io.Writer, raw json.RawMessage) error {
+	var res caseMergeBackResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return errors.New("unexpected case merge-back response")
+	}
+	if res.HeadCommit == "" && res.TargetBranch == "" && res.Strategy == "" {
+		var wrapped struct {
+			Result    *caseMergeBackResult `json:"result"`
+			MergeBack *caseMergeBackResult `json:"mergeBack"`
+		}
+		if json.Unmarshal(raw, &wrapped) == nil {
+			if wrapped.Result != nil {
+				res = *wrapped.Result
+			} else if wrapped.MergeBack != nil {
+				res = *wrapped.MergeBack
+			}
+		}
+	}
+	var line strings.Builder
+	fmt.Fprintf(&line, "merged=%t  alreadyMerged=%t  targetBranch=%s  headCommit=%s  strategy=%s",
+		res.Merged, res.AlreadyMerged, aibTerminalText(res.TargetBranch), aibTerminalText(res.HeadCommit), aibTerminalText(res.Strategy))
+	if res.Branch != "" {
+		fmt.Fprintf(&line, "  branch=%s", aibTerminalText(res.Branch))
+	}
+	line.WriteByte('\n')
+	_, err := io.WriteString(out, line.String())
+	return err
 }
