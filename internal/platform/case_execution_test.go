@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -451,5 +452,113 @@ func TestCaseMergeBack(t *testing.T) {
 	}
 	if git(origin, "rev-parse", "HEAD") != conflictOriginHead {
 		t.Fatal("origin HEAD changed despite conflict abort")
+	}
+}
+
+func TestCleanupCaseWorktree(t *testing.T) {
+	root, err := canonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := filepath.Join(root, "repo")
+	if err := os.MkdirAll(origin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := runGit(context.Background(), dir, nil, nil, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+		return strings.TrimSpace(out)
+	}
+	git(origin, "init", "-b", "main")
+	m3Write(t, filepath.Join(origin, "README.md"), "base\n")
+	git(origin, "add", "README.md")
+	git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "init")
+
+	r := &Runtime{ctx: context.Background(), cfg: Config{Roots: []string{root}}, sessions: map[string]*ownedSession{}}
+
+	// 1. Clean a Case worker session worktree with branch aib/case-<caseId>.
+	caseID := "case_gc1"
+	sessID := "session_case_gc1_1"
+	branch := "aib/case-" + caseID
+	wtWorker := filepath.Join(origin, ".aib-worktrees", sessID)
+	git(origin, "branch", branch)
+	git(origin, "worktree", "add", wtWorker, branch)
+
+	err = r.cleanupGitWorktree(Command{
+		ID:   "cmd_gc_worker",
+		Type: "worktree_cleanup",
+		Payload: map[string]any{
+			"targetSessionId": sessID,
+			"cwd":             wtWorker,
+			"branch":          branch,
+			"force":           true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("cleanup case worker worktree failed: %v", err)
+	}
+	if _, statErr := os.Stat(wtWorker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected worker worktree removed, stat err=%v", statErr)
+	}
+	if got := git(origin, "branch", "--list", branch); got != "" {
+		t.Fatalf("expected case branch deleted, got %q", got)
+	}
+
+	// 2. Repeat cleanup on already-removed Case worktree is idempotent.
+	err = r.cleanupGitWorktree(Command{
+		ID:   "cmd_gc_worker_again",
+		Type: "worktree_cleanup",
+		Payload: map[string]any{
+			"targetSessionId": sessID,
+			"cwd":             wtWorker,
+			"branch":          branch,
+			"force":           true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("idempotent cleanup of missing case worktree failed: %v", err)
+	}
+
+	// 3. Clean a prepared parent Case worktree (<origin>/.aib-worktrees/<caseId>).
+	parentID := "case_parent_gc"
+	parentBranch := "aib/case-" + parentID
+	wtParent := filepath.Join(origin, ".aib-worktrees", parentID)
+	git(origin, "branch", parentBranch)
+	git(origin, "worktree", "add", wtParent, parentBranch)
+	err = r.cleanupGitWorktree(Command{
+		ID:   "cmd_gc_parent",
+		Type: "worktree_cleanup",
+		Payload: map[string]any{
+			"targetSessionId": parentID,
+			"cwd":             wtParent,
+			"branch":          parentBranch,
+			"force":           true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("cleanup prepared parent case worktree failed: %v", err)
+	}
+	if _, statErr := os.Stat(wtParent); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected parent worktree removed, stat err=%v", statErr)
+	}
+	if got := git(origin, "branch", "--list", parentBranch); got != "" {
+		t.Fatalf("expected parent case branch deleted, got %q", got)
+	}
+
+	// 4. Reject non-aib branch or primary repository path.
+	if err := r.cleanupGitWorktree(Command{
+		ID:   "cmd_gc_bad_branch",
+		Type: "worktree_cleanup",
+		Payload: map[string]any{
+			"targetSessionId": parentID,
+			"cwd":             origin,
+			"branch":          "main",
+			"force":           true,
+		},
+	}); err == nil {
+		t.Fatal("expected rejection for non-aib branch")
 	}
 }

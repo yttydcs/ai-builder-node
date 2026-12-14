@@ -1044,15 +1044,32 @@ func (r *Runtime) cleanupGitWorktree(c Command) error {
 	if targetID == "" {
 		targetID = c.SessionID
 	}
-	if branch != "aib/"+targetID || !safeID.MatchString(targetID) {
+	caseID, isCaseBranch := strings.CutPrefix(branch, "aib/case-")
+	if !safeID.MatchString(targetID) || (!isCaseBranch && branch != "aib/"+targetID) || (isCaseBranch && !safeID.MatchString(caseID)) {
 		return errors.New("cleanup requires this session's temporary aib branch")
 	}
-	cwd, err := AllowedDirectory(r.cfg.Roots, stringValue(c.Payload, "cwd"))
+	rawCwd := stringValue(c.Payload, "cwd")
+	matchesWorktreeName := func(container, name string) bool {
+		if container != "worktrees" && container != ".aib-worktrees" {
+			return false
+		}
+		if name == targetID || strings.HasSuffix(name, "-"+targetID) {
+			return true
+		}
+		return isCaseBranch && (name == caseID || strings.HasSuffix(name, "-"+caseID))
+	}
+	cwd, err := AllowedDirectory(r.cfg.Roots, rawCwd)
 	if err != nil {
+		if isCaseBranch && errors.Is(err, os.ErrNotExist) {
+			parentDir, parentErr := AllowedDirectory(r.cfg.Roots, filepath.Dir(rawCwd))
+			if parentErr == nil && matchesWorktreeName(filepath.Base(parentDir), filepath.Base(rawCwd)) {
+				return nil
+			}
+		}
 		return err
 	}
 	container, name := filepath.Base(filepath.Dir(cwd)), filepath.Base(cwd)
-	if container != "worktrees" && container != ".aib-worktrees" || name != targetID && !strings.HasSuffix(name, "-"+targetID) {
+	if !matchesWorktreeName(container, name) {
 		return errors.New("cleanup requires a generated session worktree directory")
 	}
 	r.mu.Lock()
@@ -1143,8 +1160,10 @@ func (r *Runtime) cleanupGitWorktree(c Command) error {
 			return err
 		}
 		if strings.TrimSpace(branches) != "" && !boolValue(c.Payload, "keepBranch") {
-			if _, err := runGit(ctx, filepath.Dir(commons[repo]), nil, nil, "--git-dir", commons[repo], "branch", "-D", branch); err != nil {
-				return err
+			if out, err := runGit(ctx, filepath.Dir(commons[repo]), nil, nil, "--git-dir", commons[repo], "branch", "-D", branch); err != nil {
+				if !isCaseBranch || !strings.Contains(strings.ToLower(out+" "+err.Error()), "used by worktree") {
+					return err
+				}
 			}
 		}
 	}
